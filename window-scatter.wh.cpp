@@ -29,6 +29,8 @@ Click a window to switch; hover a preview and click its close button to ask the
 application to close it. Middle click also closes the clicked preview; Shift+
 middle click closes its application's taskbar windows across processes, monitors
 and virtual desktops, including minimized windows. Save prompts remain native.
+Shift+right click minimizes all other windows in the current overview across
+monitors, keeping the clicked window's state unchanged and the overview open.
 Right click a preview or its title to minimize or restore it within the overview.
 Restoring preserves its normal/maximized state without activating the window.
 Right clicking the background does nothing; the overview stays open.
@@ -107,7 +109,7 @@ activating the selected window. The last valid preview stays attached until all
 overlays have been hidden and DWM has presented the handoff. Overlay windows have
 native show/hide transitions disabled; DirectComposition owns the animation.
 Native exterior window shadows fade in during the last 35% of exit. Validated
-source geometry and equal delayed animations are reused; queued group-close
+source geometry and equal delayed animations are reused; queued window-removal
 notifications are removed in one batch before reflowing affected monitors.
 
 Requires Windows 11 and the private DWM shared-visual entry points (147,162).
@@ -408,6 +410,8 @@ constexpr wchar_t kOverlay[]=L"WindowScatter.Overview.v2";
 constexpr UINT kToggle=WM_APP+1,kSettings=WM_APP+2,kDismiss=WM_APP+3,kNativeTaskView=WM_APP+5,kWarmup=WM_APP+6,kSyncOrder=WM_APP+7,kReleaseInactive=WM_APP+8,kShellTaskView=WM_APP+10,kAccentChanged=WM_APP+11,kWindowGone=WM_APP+12,kNativeConsumed=WM_APP+13,kShow=WM_APP+14;
 constexpr UINT kGestureBegin=WM_APP+15,kGestureUpdate=WM_APP+16,kGestureEnd=WM_APP+17,kGestureCancel=WM_APP+18;
 constexpr UINT kWindowStateChanged=WM_APP+19,kTaskbarOrder=WM_APP+20,kSceneChanged=WM_APP+21,kTitleChanged=WM_APP+22;
+constexpr UINT kRefreshHover=WM_APP+23;
+constexpr UINT_PTR kHoverTimer=1;
 constexpr ULONG_PTR kInputMarker=0x57534354;
 constexpr wchar_t kShellReadyProperty[]=L"WindowScatter.ShellReady.v4";
 constexpr wchar_t kNativeBypassProperty[]=L"WindowScatter.NativeTaskView.v4";
@@ -973,6 +977,31 @@ static double Curve(double t) {
 }
 static double CurveDerivative(double t){return 81*t*std::exp(-9*t)/(1-10*std::exp(-9.0));}
 
+struct Flight {bool active=false;int bend=0;Box velocity{};};
+// One analytic trajectory for the whole flight, starting vertically on opening.
+// A decaying velocity term carries momentum across interruptions.
+// The endpoint correction makes the damped timing stop with zero velocity.
+static Box FlightSample(Box a,Box b,const Flight&f,double u,double duration,bool derivative=false){
+    u=std::clamp(u,0.,1.);double p=Curve(u),dp=CurveDerivative(u),d=CurveDerivative(1);
+    if(f.active){p+=d*u*u*u*(1-u);dp+=d*(3*u*u-4*u*u*u);}
+    double h=p,dh=1;
+    if(f.bend==1){h=p*p;dh=2*p;}
+    // A pronounced cubic bow with a diagonal end tangent: Bezier controls at
+    // (0.70, 1/3) and (0.85, 2/3) in normalized horizontal/vertical progress.
+    // Horizontal travel remains active all the way to the taskbar.
+    if(f.bend==-1){h=p+.55*p*(1-p)*(2-p);dh=2.1-3.3*p+1.65*p*p;}
+    double r=u*std::pow(1-u,3),dr=std::pow(1-u,2)*(1-4*u);
+    if(derivative){
+        if(duration<=0||u>=1)return {};
+        Box v{(b.x-a.x)*dh*dp/duration,(b.y-a.y)*dp/duration,(b.w-a.w)*dh*dp/duration,(b.h-a.h)*dp/duration};
+        if(f.active){v.x+=f.velocity.x*dr;v.y+=f.velocity.y*dr;v.w+=f.velocity.w*dr;v.h+=f.velocity.h*dr;}return v;
+    }
+    // Width shares horizontal progress, so neighbouring cards cannot expand
+    // into one another while their centres are still travelling vertically.
+    Box pose=Mix(a,b,p);pose.x=a.x+(b.x-a.x)*h;pose.w=a.w+(b.w-a.w)*h;
+    if(f.active){pose.x+=f.velocity.x*duration*r;pose.y+=f.velocity.y*duration*r;pose.w+=f.velocity.w*duration*r;pose.h+=f.velocity.h*duration*r;}return pose;
+}
+
 enum class MemoryMode{Automatic,Resident,Saver};
 static std::wstring WindowGroupKey(HWND window){
     ComPtr<IPropertyStore> properties;PROPVARIANT value{};std::wstring key;
@@ -987,20 +1016,21 @@ static std::wstring WindowGroupKey(HWND window){
 }
 struct TaskbarEntry{HWND window;HMONITOR monitor;std::wstring group;double x,y,w=0,h=0;};
 // UI Automation can take a shell round trip. Keep all of it on an event-driven
-// worker: the renderer only copies a small completed snapshot under a mutex.
+// worker. Opening requests its own generation and waits only a bounded time;
+// an unavailable fresh snapshot must never reuse coordinates from an older one.
 class TaskbarOrder {
-    HANDLE request=nullptr,stop=nullptr,thread=nullptr;HWND notify=nullptr;
+    HANDLE request=nullptr,stop=nullptr,thread=nullptr,completed=nullptr;HWND notify=nullptr;
+    std::atomic<ULONG> requested{0};ULONG published=0;
     std::mutex mutex;std::vector<TaskbarEntry> snapshot;
     static DWORD WINAPI Worker(void*parameter){static_cast<TaskbarOrder*>(parameter)->Run();return 0;}
     static BOOL CALLBACK CollectTaskbars(HWND w,LPARAM p){wchar_t cls[64];GetClassName(w,cls,64);if(!wcscmp(cls,L"Shell_TrayWnd")||!wcscmp(cls,L"Shell_SecondaryTrayWnd"))reinterpret_cast<std::vector<HWND>*>(p)->push_back(w);return TRUE;}
     void Run(){
-        CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         {ComPtr<IUIAutomation> automation;CoCreateInstance(CLSID_CUIAutomation8,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&automation));
         if(automation){ComPtr<IUIAutomation2> timed;if(SUCCEEDED(automation.As(&timed))){timed->put_ConnectionTimeout(200);timed->put_TransactionTimeout(200);}
             HANDLE events[]{stop,request};while(WaitForMultipleObjects(2,events,FALSE,INFINITE)==WAIT_OBJECT_0+1){
-                std::vector<TaskbarEntry> result;std::vector<HWND> bars;
+                ULONG generation=requested.load();std::vector<TaskbarEntry> result;std::vector<HWND> bars;
                 EnumWindows(CollectTaskbars,reinterpret_cast<LPARAM>(&bars));
-                bool valid=false;
                 for(HWND bar:bars){
                     ComPtr<IUIAutomationElement> root;ComPtr<IUIAutomationCondition> condition;ComPtr<IUIAutomationCacheRequest> cache;ComPtr<IUIAutomationElementArray> buttons;
                     VARIANT cls{};cls.vt=VT_BSTR;cls.bstrVal=SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
@@ -1010,7 +1040,7 @@ class TaskbarOrder {
                     if(SUCCEEDED(hr))hr=cache->AddProperty(UIA_AutomationIdPropertyId);
                     if(SUCCEEDED(hr))hr=cache->AddProperty(UIA_BoundingRectanglePropertyId);
                     if(SUCCEEDED(hr))hr=root->FindAllBuildCache(TreeScope_Descendants,condition.Get(),cache.Get(),&buttons);
-                    if(FAILED(hr))continue;valid=true;int count=0;buttons->get_Length(&count);HMONITOR monitor=MonitorFromWindow(bar,MONITOR_DEFAULTTONEAREST);
+                    if(FAILED(hr))continue;int count=0;buttons->get_Length(&count);HMONITOR monitor=MonitorFromWindow(bar,MONITOR_DEFAULTTONEAREST);
                     for(int n=0;n<count;++n){ComPtr<IUIAutomationElement> button;BSTR id=nullptr;RECT bounds{};
                         if(FAILED(buttons->GetElement(n,&button)))continue;
                         button->get_CachedAutomationId(&id);button->get_CachedBoundingRectangle(&bounds);
@@ -1019,19 +1049,24 @@ class TaskbarOrder {
                         SysFreeString(id);
                     }
                 }
-                if(valid){std::stable_sort(result.begin(),result.end(),[](const auto&a,const auto&b){if(a.monitor!=b.monitor)return reinterpret_cast<UINT_PTR>(a.monitor)<reinterpret_cast<UINT_PTR>(b.monitor);return a.y!=b.y?a.y<b.y:a.x<b.x;});
-                    {std::lock_guard<std::mutex> lock(mutex);snapshot=std::move(result);}PostMessage(notify,kTaskbarOrder,0,0);}
+                std::stable_sort(result.begin(),result.end(),[](const auto&a,const auto&b){if(a.monitor!=b.monitor)return reinterpret_cast<UINT_PTR>(a.monitor)<reinterpret_cast<UINT_PTR>(b.monitor);return a.y!=b.y?a.y<b.y:a.x<b.x;});
+                {std::lock_guard<std::mutex> lock(mutex);snapshot=std::move(result);published=generation;}SetEvent(completed);PostMessage(notify,kTaskbarOrder,0,0);
             }
         }}CoUninitialize();
     }
 public:
-    void Start(HWND hwnd){if(thread)return;notify=hwnd;request=CreateEvent(nullptr,FALSE,FALSE,nullptr);stop=CreateEvent(nullptr,TRUE,FALSE,nullptr);
-        if(request&&stop)thread=CreateThread(nullptr,0,Worker,this,0,nullptr);if(!thread){Stop();return;}Refresh();}
-    void Refresh(){if(request)SetEvent(request);}
+    void Start(HWND hwnd){if(thread)return;notify=hwnd;request=CreateEvent(nullptr,FALSE,FALSE,nullptr);stop=CreateEvent(nullptr,TRUE,FALSE,nullptr);completed=CreateEvent(nullptr,FALSE,FALSE,nullptr);
+        if(request&&stop&&completed)thread=CreateThread(nullptr,0,Worker,this,0,nullptr);if(!thread){Stop();return;}Refresh();}
+    ULONG Refresh(){if(!request)return 0;ULONG ticket=++requested;SetEvent(request);return ticket;}
+    std::vector<TaskbarEntry> Fresh(DWORD timeout=150,ULONG ticket=0){
+        if(!thread)return {};if(!ticket)ticket=Refresh();ULONGLONG until=GetTickCount64()+timeout;
+        for(;;){{std::lock_guard<std::mutex> lock(mutex);if(published>=ticket)return snapshot;}
+            ULONGLONG now=GetTickCount64();if(now>=until)return {};WaitForSingleObject(completed,DWORD(until-now));}
+    }
     std::vector<TaskbarEntry> Read(){std::lock_guard<std::mutex> lock(mutex);return snapshot;}
     bool Running()const{return thread!=nullptr;}
     void Stop(){if(stop)SetEvent(stop);if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);thread=nullptr;}
-        if(request){CloseHandle(request);request=nullptr;}if(stop){CloseHandle(stop);stop=nullptr;}}
+        if(request){CloseHandle(request);request=nullptr;}if(stop){CloseHandle(stop);stop=nullptr;}if(completed){CloseHandle(completed);completed=nullptr;}}
     ~TaskbarOrder(){Stop();}
 };
 struct Settings{bool winTab=true;int duration=320;MemoryMode memoryMode=MemoryMode::Automatic;bool foldTaskbar=true;};
@@ -1098,6 +1133,7 @@ struct Item {
     Box original,target,minimizedOrigin,taskbarButton;
     Box layoutAnchor;bool anchorMinimized=false;LayoutSlot anchorSlot,layoutSlot;
     Box motionFrom,motionTo;
+    Flight flight,capturedFlight;
     float radiusFrom=0,radiusTo=0;
     double radiusDelay=0,radiusSeconds=0;
     double labelFrom=0,labelTo=0,labelSeconds=0;
@@ -1130,13 +1166,21 @@ struct Item {
     float nativeRadius=0;
     HTHUMBNAIL thumbnail=nullptr;
     ComPtr<IDCompositionVisual2> surface,position,content,border,borderFill,label,buttons;
-    ComPtr<IDCompositionScaleTransform> scale,borderScale;
+    ComPtr<IDCompositionScaleTransform> scale;
+    struct OutlineLayer {
+        ComPtr<IDCompositionVisual2> body,fill,title;
+        ComPtr<IDCompositionScaleTransform> scale;
+        ComPtr<IDCompositionRectangleClip> clip;
+        ComPtr<IDCompositionEffectGroup> titleOpacity;
+        ComPtr<IDCompositionSurface> ink,caption;
+    } outline[2];
+    ComPtr<IDCompositionColorMatrixEffect> outlineColor;
     ComPtr<IDCompositionRectangleClip> clip;
     ComPtr<IDCompositionEffectGroup> borderEffect,labelEffect;
     ComPtr<IDCompositionSurface> labelSurface,borderSurface;
     UINT32 borderColor=0;bool borderAttached=false,buttonsAttached=false;
     WindowButton hotButton=WindowButton::None;
-    float stroke=3,gap=4,borderWidth=1,borderHeight=1;
+    float stroke=3,gap=4;
     float titleLeft=0,titleRight=0,titleHeight=0;
     std::wstring titleText;double titleWidth=0,titleRadius=0;float titleDpi=0;
     float Outset()const{return stroke+gap;}
@@ -1191,10 +1235,10 @@ public:
     HWND previous=nullptr,chosen=nullptr,selectedSource=nullptr,pressedButtonSource=nullptr,restoreSource=nullptr;
     WindowButton pressedButton=WindowButton::None;
     struct LeftPress {HWND view=nullptr,source=nullptr;DWORD process=0;} leftPress;
-    struct MiddlePress {HWND source=nullptr;DWORD process=0;bool group=false;} middlePress;
-    struct RightPress {HWND view=nullptr,source=nullptr;DWORD process=0;bool minimized=false;} rightPress;
+    struct MiddlePress {HWND view=nullptr,source=nullptr;DWORD process=0;bool group=false;} middlePress;
+    struct RightPress {HWND view=nullptr,source=nullptr;DWORD process=0;bool minimized=false,minimizeOthers=false;} rightPress;
     POINT lastPointer{};
-    bool keyboardSelection=false;
+    bool keyboardSelection=false,hoverTimer=false;
     UINT gestureToken=0;
     double gestureOriginX=0,gestureOriginY=0,gestureWidth=1,gestureHeight=1;
     ULONGLONG gestureStarted=0,gestureNavigationStarted=0,gestureStepAt=0;
@@ -1222,7 +1266,8 @@ public:
             for(HWND source:a.deferredSceneChanges)PostMessage(a.controller,kSceneChanged,reinterpret_cast<WPARAM>(source),0);a.deferredSceneChanges.clear();
             for(HWND source:a.deferredTitleChanges)PostMessage(a.controller,kTitleChanged,reinterpret_cast<WPARAM>(source),0);a.deferredTitleChanges.clear();
             for(HWND source:a.deferredRemovals)PostMessage(a.controller,kWindowGone,reinterpret_cast<WPARAM>(source),0);a.deferredRemovals.clear();
-            for(auto event:a.deferredGestures)PostMessage(a.controller,event.message,event.token,event.data);a.deferredGestures.clear();}}
+            for(auto event:a.deferredGestures)PostMessage(a.controller,event.message,event.token,event.data);a.deferredGestures.clear();
+            if(a.phase==Phase::Opening||a.phase==Phase::Settled)PostMessage(a.controller,kRefreshHover,0,0);}}
     };
     LARGE_INTEGER frequency{};
     double start=0,seconds=0,from=0,to=1,progress=0;
@@ -1551,7 +1596,7 @@ public:
         }else if(!accentValid){COLORREF c=GetSysColor(COLOR_HIGHLIGHT);rgb=(GetRValue(c)<<16)|(GetGValue(c)<<8)|GetBValue(c);}
         if(rgb==accentColor)return;accentColor=rgb;
         if(!building&&phase!=Phase::Hidden&&device){
-            for(auto&v:views)for(auto&i:v->items)if(i.borderAttached&&!CreateOutline(*v,i)){End(false);return;}
+            for(auto&v:views)for(auto&i:v->items)if(i.borderAttached){if(!CreateOutline(*v,i)){End(false);return;}SyncDecorations(*v,i);}
             device->Commit();
         }
     }
@@ -1594,62 +1639,69 @@ public:
         if(shoulder>0)sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(left-shoulder,edge),D2D1::SizeF(shoulder,shoulder),0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);return sink->Close();
     }
-    template<class Value> static void SetCorners(Item&i,Value radius){
+    template<class Value> static void SetClipCorners(IDCompositionRectangleClip*c,Value radius){
         // Reuse the clip already needed for rectangular bounds. Native rounded
         // clipping needs no bitmap mask, filter inputs or per-frame CPU updates.
-        auto*c=i.clip.Get();
         c->SetTopLeftRadiusX(radius);c->SetTopLeftRadiusY(radius);
         c->SetTopRightRadiusX(radius);c->SetTopRightRadiusY(radius);
         c->SetBottomLeftRadiusX(radius);c->SetBottomLeftRadiusY(radius);
         c->SetBottomRightRadiusX(radius);c->SetBottomRightRadiusY(radius);
     }
+    template<class Value> static void SetCorners(Item&i,Value radius){SetClipCorners(i.clip.Get(),radius);}
     bool EnsureDecorations(View&v,Item&i){
-        if(i.border&&i.borderFill&&i.buttons&&i.borderScale&&i.borderEffect)return true;
+        if(i.border&&i.borderFill&&i.buttons&&i.borderEffect)return true;
         HRESULT hr=device->CreateVisual(i.border.ReleaseAndGetAddressOf());
         if(SUCCEEDED(hr))hr=device->CreateVisual(i.borderFill.ReleaseAndGetAddressOf());
         if(SUCCEEDED(hr))hr=device->CreateVisual(i.buttons.ReleaseAndGetAddressOf());
-        if(SUCCEEDED(hr))hr=device->CreateScaleTransform(i.borderScale.ReleaseAndGetAddressOf());
         if(SUCCEEDED(hr))hr=device->CreateEffectGroup(i.borderEffect.ReleaseAndGetAddressOf());
         if(FAILED(hr))return false;
-        i.border->SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);i.borderFill->SetTransform(i.borderScale.Get());
-        i.border->AddVisual(i.borderFill.Get(),TRUE,nullptr);i.border->SetOffsetX(-i.Outset());i.border->SetOffsetY(-i.Outset());
+        i.border->SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);
+        i.border->AddVisual(i.borderFill.Get(),TRUE,nullptr);
         i.borderEffect->SetOpacity(0.f);i.border->SetEffect(i.borderEffect.Get());i.buttons->SetOffsetY(CloseInset(v));return true;
     }
     bool CreateOutline(View&v,Item&i){
         if(!EnsureDecorations(v,i))return false;
-        // A hollow premultiplied surface leaves the requested gap transparent.
-        // Rasterize once at overview size, then animate its transform on the GPU.
-        i.borderWidth=float(i.target.w)+2*i.Outset();i.borderHeight=float(i.target.h)+TitleProtrusion(v,i)+2*i.Outset();
-        float o=i.Outset(),w=float(i.target.w),h=float(i.target.h);
-        float r=OverviewRadius(v,i.target);
-        ComPtr<ID2D1RoundedRectangleGeometry> body;ComPtr<ID2D1Geometry> path;
-        HRESULT hr=d2dFactory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(o,o,o+w,o+h),r,r),&body);
-        if(SUCCEEDED(hr))path=body;
-        if(SUCCEEDED(hr)&&i.titleHeight>0&&i.titleRight>i.titleLeft){
-            ComPtr<ID2D1PathGeometry> title,combined;ComPtr<ID2D1GeometrySink> sink;
-            hr=TitleGeometry(v,i,o,o+h-v.dpi,title);
-            if(SUCCEEDED(hr))hr=d2dFactory->CreatePathGeometry(&combined);
-            if(SUCCEEDED(hr))hr=combined->Open(&sink);
-            if(SUCCEEDED(hr))hr=body->CombineWithGeometry(title.Get(),D2D1_COMBINE_MODE_UNION,nullptr,.1f,sink.Get());
-            if(SUCCEEDED(hr))hr=sink->Close();if(SUCCEEDED(hr))path=combined;
-        }
+        // Red is the expanded union; green subtracts the interior and gap.
+        // Convert their coverage to premultiplied accent/alpha after composing
+        // the whole subtree. Transparent previews keep a genuinely hollow gap.
+        // Body clips resize on the GPU; captions stay at their native size.
+        HRESULT hr=S_OK;ComPtr<IDCompositionDevice3> effects;
+        if(!i.outlineColor){hr=device.As(&effects);if(SUCCEEDED(hr))hr=effects->CreateColorMatrixEffect(&i.outlineColor);}
         if(FAILED(hr))return false;
-        HRESULT drawResult=S_OK;
-        hr=Paint(i.borderSurface,UINT(std::ceil(i.borderWidth)),UINT(std::ceil(i.borderHeight)),false,[&](ID2D1DeviceContext*ctx){
-            ComPtr<ID2D1SolidColorBrush> brush,clear;
-            drawResult=ctx->CreateSolidColorBrush(OutlineColor(accentColor),&brush);if(FAILED(drawResult))return;
-            drawResult=ctx->CreateSolidColorBrush(D2D1::ColorF(0,0.f),&clear);if(FAILED(drawResult))return;
-            ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            ctx->DrawGeometry(path.Get(),brush.Get(),2*i.Outset());
-            // Erase the interior and gap. This creates a true constant-distance
-            // offset of the native circular clip, including on transparent windows.
-            ctx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-            ctx->FillGeometry(path.Get(),clear.Get());ctx->DrawGeometry(path.Get(),clear.Get(),2*i.gap);
-        });
-        if(SUCCEEDED(hr))hr=drawResult;
-        if(SUCCEEDED(hr))hr=i.borderFill->SetContent(i.borderSurface.Get());
-        if(SUCCEEDED(hr))i.borderColor=accentColor;
-        return SUCCEEDED(hr);
+        auto color=OutlineColor(accentColor);D2D1_MATRIX_5X4_F matrix{};
+        matrix._11=color.r*color.a;matrix._12=color.g*color.a;matrix._13=color.b*color.a;matrix._14=color.a;
+        // The matrix itself writes premultiplied RGB and alpha from coverage;
+        // do not unpremultiply the mask or premultiply its output a second time.
+        i.outlineColor->SetMatrix(matrix);i.outlineColor->SetAlphaMode(D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);i.outlineColor->SetClampOutput(TRUE);
+        if(i.borderSurface){i.borderColor=accentColor;return true;}
+        i.borderFill->SetEffect(i.outlineColor.Get());i.borderFill->RemoveAllVisuals();
+        for(int n=0;n<2;++n){auto&layer=i.outline[n];float padding=n?i.gap:i.Outset();
+            if(!layer.body){
+                hr=device->CreateVisual(&layer.body);
+                if(SUCCEEDED(hr))hr=device->CreateVisual(&layer.fill);
+                if(SUCCEEDED(hr))hr=device->CreateVisual(&layer.title);
+                if(SUCCEEDED(hr))hr=device->CreateScaleTransform(&layer.scale);
+                if(SUCCEEDED(hr))hr=device->CreateRectangleClip(&layer.clip);
+                if(SUCCEEDED(hr))hr=device->CreateEffectGroup(&layer.titleOpacity);
+                if(SUCCEEDED(hr))hr=Paint(layer.ink,1,1,true,[&](auto*c){c->Clear(D2D1::ColorF(n?0x00FF00:0xFF0000));});
+                if(FAILED(hr))return false;
+                layer.fill->SetContent(layer.ink.Get());layer.fill->SetTransform(layer.scale.Get());
+                layer.fill->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);layer.clip->SetLeft(0.f);layer.clip->SetTop(0.f);
+                layer.body->AddVisual(layer.fill.Get(),FALSE,nullptr);layer.body->SetClip(layer.clip.Get());
+                layer.title->SetEffect(layer.titleOpacity.Get());
+            }
+            layer.body->SetOffsetX(-padding);layer.body->SetOffsetY(-padding);
+            ComPtr<ID2D1PathGeometry> title;hr=TitleGeometry(v,i,i.Outset(),i.Outset(),title);if(FAILED(hr))return false;
+            HRESULT draw=S_OK;
+            hr=Paint(layer.caption,UINT(std::ceil(i.target.w+2*i.Outset())),UINT(std::ceil(i.titleHeight+2*i.Outset())),false,[&](auto*c){
+                ComPtr<ID2D1SolidColorBrush> brush;draw=c->CreateSolidColorBrush(D2D1::ColorF(n?0x00FF00:0xFF0000),&brush);
+                if(FAILED(draw))return;c->FillGeometry(title.Get(),brush.Get());c->DrawGeometry(title.Get(),brush.Get(),2*padding);
+            });
+            if(FAILED(hr)||FAILED(draw))return false;
+            layer.title->SetContent(layer.caption.Get());
+            i.borderFill->AddVisual(layer.body.Get(),FALSE,nullptr);i.borderFill->AddVisual(layer.title.Get(),FALSE,nullptr);
+        }
+        i.borderSurface=i.outline[0].ink;i.borderColor=accentColor;return true;
     }
     void PrepareIcon(View&v,Item&i){
         if(i.iconQueried)return;i.iconQueried=true;
@@ -1675,16 +1727,14 @@ public:
         if(i.minimized)i.minimizedOrigin=TaskbarOrigin(v,i);
         // Only the selected preview needs a border surface. Avoid allocating
         // and rasterizing one full-size transparent bitmap for every window.
-        i.borderWidth=float(i.target.w)+2*i.Outset();i.borderHeight=float(i.target.h)+2*i.Outset();
         wchar_t title[512]{};GetWindowText(i.source,title,480);if(!title[0])wcscpy_s(title,L"Window");
         if(i.label&&i.titleText==title&&i.titleWidth==i.target.w&&i.titleRadius==OverviewRadius(v,i.target)&&i.titleDpi==v.dpi){
-            i.borderHeight=float(i.target.h)+TitleProtrusion(v,i)+2*i.Outset();return true;
+            return true;
         }
         if(i.label)i.position->RemoveVisual(i.label.Get());
         PrepareIcon(v,i);
         UINT width=UINT(std::max(1.,std::ceil(i.target.w))),height=UINT(std::ceil(24*v.dpi));
         i.titleHeight=float(height);i.titleLeft=i.titleRight=0;
-        i.borderHeight=float(i.target.h)+TitleProtrusion(v,i)+2*i.Outset();
         HRESULT hr=Paint(i.labelSurface,width,height,false,[&](ID2D1DeviceContext*ctx){
             ComPtr<IDWriteTextLayout> layout;
             ComPtr<ID2D1SolidColorBrush> textBrush,bgBrush;ComPtr<ID2D1Bitmap1> icon;
@@ -1732,8 +1782,8 @@ public:
                 auto animation=MakeAnimation(a,b,duration);if(!animation){setter(float(b));return;}
                 LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
             };
-            property((i.motionFrom.w-i.target.w)*.5,(i.motionTo.w-i.target.w)*.5,seconds,[&](auto value){i.label->SetOffsetX(value);});
-            property(i.motionFrom.h-v->dpi,i.motionTo.h-v->dpi,seconds,[&](auto value){i.label->SetOffsetY(value);});
+            PoseProperty(i,{0,0,.5,0},-i.target.w*.5,[&](auto value){i.label->SetOffsetX(value);},true);
+            PoseProperty(i,{0,0,0,1},-v->dpi,[&](auto value){i.label->SetOffsetY(value);},true);
             property(i.labelFrom,i.labelTo,i.labelSeconds,[&](auto value){i.labelEffect->SetOpacity(value);});
             if(i.borderFill)i.borderFill->SetContent(nullptr);i.borderSurface.Reset();
             if(i.borderAttached){if(!CreateOutline(*v,i)){End(false);return false;}SyncDecorations(*v,i);}
@@ -1783,13 +1833,13 @@ public:
         if(HasMinimizeButton(i)&&contains(MinimizeBox(v,window)))return WindowButton::Minimize;
         return WindowButton::None;
     }
-    void HoverButtons(View&v,int index,POINT point){
+    void HoverButtons(View&v,int index,POINT point,bool updateCursor=true){
         bool changed=false,hand=false;
         for(size_t n=0;n<v.items.size();++n){auto&i=v.items[n];auto hot=int(n)==index?ButtonAt(v,int(n),point):WindowButton::None;
             if(hot!=WindowButton::None)hand=true;if(i.hotButton==hot)continue;i.hotButton=hot;
             if(i.buttons)i.buttons->SetContent(v.buttonSurfaces[HasMinimizeButton(i)][int(hot)].Get());changed=true;
         }
-        SetCursor(LoadCursor(nullptr,hand?IDC_HAND:IDC_ARROW));if(changed)device->Commit();
+        if(updateCursor)SetCursor(LoadCursor(nullptr,hand?IDC_HAND:IDC_ARROW));if(changed)device->Commit();
     }
     static bool RequestClose(HWND source,DWORD expectedProcess){
         DWORD process=0;GetWindowThreadProcessId(source,&process);
@@ -1826,12 +1876,21 @@ public:
         CloseGroup group{WindowGroupKey(source),{}};EnumWindows(CollectCloseGroup,reinterpret_cast<LPARAM>(&group));
         size_t posted=0;for(const auto&[window,pid]:group.windows)posted+=RequestClose(window,pid);return posted;
     }
-    static bool RequestMinimize(const Item&i){
+    static bool RequestMinimize(const Item&i,bool withoutActivation=false){
         DWORD process=0;GetWindowThreadProcessId(i.source,&process);
         if(!HasMinimizeButton(i)||!IsWindow(i.source)||IsIconic(i.source)||(i.sourceProcess&&process!=i.sourceProcess))return false;
-        // The source application handles the request; its native state event
-        // moves the retained preview to the shelf after minimization succeeds.
+        // Bulk minimization must not activate the next application window as
+        // SC_MINIMIZE can. Both paths update tiles only after native events.
+        if(withoutActivation)return ShowWindowAsync(i.source,SW_SHOWMINNOACTIVE)!=FALSE;
         return PostMessage(i.source,WM_SYSCOMMAND,SC_MINIMIZE,0)!=FALSE;
+    }
+    size_t RequestMinimizeOthers(HWND keep,DWORD expectedProcess){
+        DWORD process=0;if(!GetWindowThreadProcessId(keep,&process)||(expectedProcess&&process!=expectedProcess))return 0;
+        bool present=false;for(const auto&v:views)for(const auto&i:v->items)if(i.source==keep)present=true;
+        if(!present)return 0;
+        // Only act on the current overview snapshot. The kept source receives
+        // no state or activation request; native events update all other tiles.
+        size_t posted=0;for(const auto&v:views)for(const auto&i:v->items)if(i.source!=keep)posted+=RequestMinimize(i,true);return posted;
     }
     static bool RequestRestoreInOverview(const Item&i){
         DWORD process=0;GetWindowThreadProcessId(i.source,&process);
@@ -1931,7 +1990,7 @@ public:
                 int score=(entry.monitor==v.monitor?0:2)+(entry.window==i.source?0:1);
                 if(score<rank){rank=score;best=&entry;}
             }
-            if(best)i.taskbarButton={best->x-v.bounds.left,best->y-v.bounds.top,best->w,best->h};
+            i.taskbarButton={};if(best&&best->monitor==v.monitor)i.taskbarButton={best->x-v.bounds.left,best->y-v.bounds.top,best->w,best->h};
             if(i.minimized){changed|=previousRank!=i.taskbarRank;i.minimizedOrigin=TaskbarOrigin(v,i);}
         }
         return changed;
@@ -1939,8 +1998,8 @@ public:
     static Box TaskbarOrigin(const View&v,const Item&i){
         Box button=i.taskbarButton;
         if(button.w<=0||button.h<=0){
-            // No synchronous UIA query on the opening path. A cold/missing
-            // snapshot falls back to this monitor's taskbar edge.
+            // A missing fresh snapshot falls back to this monitor's current
+            // taskbar edge; no older button coordinates are retained.
             MONITORINFO mi{sizeof(mi)};double width=v.bounds.right-v.bounds.left,height=v.bounds.bottom-v.bounds.top;
             button={std::clamp(i.target.cx(),24.*v.dpi,std::max(24.*v.dpi,width-24*v.dpi))-24*v.dpi,height-48*v.dpi,48*v.dpi,48*v.dpi};
             if(GetMonitorInfo(v.monitor,&mi)){
@@ -1950,6 +2009,8 @@ public:
                 else if(mi.rcWork.right<mi.rcMonitor.right){button.x=mi.rcWork.right-v.bounds.left;button.y=std::clamp(i.target.cy(),24.*v.dpi,height-24*v.dpi)-24*v.dpi;}
             }
         }
+        double inset=std::min(double(OverviewRadius(v,button))*.25,std::max(0.,(button.w-1)*.5));
+        button.x+=inset;button.w-=2*inset;
         return button;
     }
     void ApplyTaskbarOrder(View&v){AssignTaskbarOrder(v,taskbarOrder.Read());}
@@ -2277,13 +2338,14 @@ public:
     bool Begin(){
         if(phase!=Phase::Hidden||building)return false;
         CancelWaitableTimer(timer);idleTimer=false;
-        previous=GetForegroundWindow();chosen=nullptr;progress=0;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);taskbarOrder.Refresh();
+        previous=GetForegroundWindow();chosen=nullptr;progress=0;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);ULONG openingRequest=taskbarOrder.Refresh();
         memoryPressure=settings.memoryMode==MemoryMode::Automatic&&LowMemory();
         if(!EnsureDevice()){building=false;return false;}
         if(!desktops)CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&desktops));
         EnumDisplayMonitors(nullptr,nullptr,AddMonitor,reinterpret_cast<LPARAM>(this));
         EnumWindows(AddWindow,reinterpret_cast<LPARAM>(this));
         for(auto&v:views)if(!v->items.empty()&&!CreateView(*v)){building=false;End(false);return false;}
+        auto openingOrder=taskbarOrder.Fresh(150,openingRequest);
         size_t count=0;
         for(auto&v:views)if(v->hwnd){
             std::erase_if(v->items,[&](Item&i){return !CreateItem(*v,i);});
@@ -2294,7 +2356,7 @@ public:
                 if(a.original.h!=b.original.h)return a.original.h>b.original.h;
                 return reinterpret_cast<ULONG_PTR>(a.source)<reinterpret_cast<ULONG_PTR>(b.source);
             });
-            ApplyTaskbarOrder(*v);auto layout=Arrange(*v,false);
+            AssignTaskbarOrder(*v,openingOrder);auto layout=Arrange(*v,false);
             if(layout.size()!=v->items.size()){building=false;End(false);return false;}
             for(size_t j=0;j<layout.size();++j){v->items[j].target=layout[j];if(!CreateTitle(*v,v->items[j])){building=false;End(false);return false;}}
             count+=v->items.size();
@@ -2344,18 +2406,66 @@ public:
         }
         animation->End(delay+duration,float(b));return animation;
     }
-    void SyncDecorations(View&v,Item&i){
-        Box a=phase==Phase::Settled?i.target:i.motionFrom,b=phase==Phase::Settled?i.target:i.motionTo;
-        auto property=[&](double from,double to,auto setter){
-            if(phase==Phase::Settled||seconds<=0||std::abs(to-from)<.00001){setter(float(to));return;}
-            auto animation=MakeAnimation(from,to,seconds);if(!animation){setter(float(to));return;}
+    template<class Setter> void PoseProperty(Item&i,Box weights,double offset,Setter setter,bool join=false){
+        auto project=[&](Box b){return b.x*weights.x+b.y*weights.y+b.w*weights.w+b.h*weights.h;};
+        double a=project(i.motionFrom)+offset,b=project(i.motionTo)+offset;
+        if(!i.flight.active&&!join){Property(a,b,setter);return;}
+        if(seconds<=0||phase==Phase::Settled){setter(float(b));return;}
+        ComPtr<IDCompositionAnimation> animation;
+        if(!i.flight.active)animation=MakeAnimation(a,b,seconds);
+        else if(SUCCEEDED(device->CreateAnimation(&animation))){
+            constexpr int parts=32;double dt=seconds/parts;
+            for(int n=0;n<parts;++n){double u=double(n)/parts,v=double(n+1)/parts;
+                double f0=project(FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds))+offset,f1=project(FlightSample(i.motionFrom,i.motionTo,i.flight,v,seconds))+offset;
+                double m0=project(FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds,true)),m1=project(FlightSample(i.motionFrom,i.motionTo,i.flight,v,seconds,true));
+                double c2=(3*(f1-f0)/dt-2*m0-m1)/dt,c3=(2*(f0-f1)/dt+m0+m1)/(dt*dt);
+                animation->AddCubic(n*dt,float(f0),float(m0),float(c2),float(c3));
+            }animation->End(seconds,float(b));
+        }
+        if(!animation){setter(float(b));return;}
+        if(join){LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);}
+        else animations.push_back({a,b,seconds,animation});
+        setter(animation.Get());
+    }
+    void SetOutlinePose(View&v,Item&i,Box b,float radius,float opacity){
+        if(i.outlineColor){auto color=OutlineColor(i.borderColor);float channels[]={color.r,color.g,color.b,color.a};
+            for(int channel=0;channel<4;++channel)i.outlineColor->SetMatrixElement(1,channel,(opacity-1)*channels[channel]);}
+        for(int n=0;n<2;++n){auto&layer=i.outline[n];if(!layer.body)continue;float pad=n?i.gap:i.Outset();
+            layer.scale->SetScaleX(float(b.w+2*pad));layer.scale->SetScaleY(float(b.h+2*pad));
+            layer.clip->SetRight(float(b.w+2*pad));layer.clip->SetBottom(float(b.h+2*pad));SetClipCorners(layer.clip.Get(),radius+pad);
+            layer.title->SetOffsetX(float((b.w-i.target.w)*.5-i.Outset()));layer.title->SetOffsetY(float(b.h-v.dpi-i.Outset()));
+            layer.titleOpacity->SetOpacity(opacity);
+        }
+    }
+    void AnimateOutline(View&v,Item&i,bool join=false){
+        auto property=[&](double a,double b,double duration,double delay,auto setter){
+            if(!join){Property(a,b,setter,duration,delay);return;}
+            if(duration<=0||std::abs(b-a)<.00001){setter(float(b));return;}
+            auto animation=MakeAnimation(a,b,duration,delay);if(!animation){setter(float(b));return;}
             LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
         };
-        // A decoration first hovered during motion joins the existing absolute
-        // timeline; it must not jump to the destination or restart the scene.
-        property((a.w+2*i.Outset())/i.borderWidth,(b.w+2*i.Outset())/i.borderWidth,[&](auto value){i.borderScale->SetScaleX(value);});
-        property((a.h+TitleProtrusion(v,i)+2*i.Outset())/i.borderHeight,(b.h+TitleProtrusion(v,i)+2*i.Outset())/i.borderHeight,[&](auto value){i.borderScale->SetScaleY(value);});
-        property(a.w-ButtonsWidth(v,i)-CloseInset(v),b.w-ButtonsWidth(v,i)-CloseInset(v),[&](auto value){i.buttons->SetOffsetX(value);});
+        // Fading both masks leaves t*(1-t) coverage inside the caption.
+        // Subtract (1-t) times its green coverage before clamping to alpha,
+        // so a partially transparent title still has a hollow outline.
+        if(i.outlineColor){auto color=OutlineColor(i.borderColor);float channels[]={color.r,color.g,color.b,color.a};
+            for(int channel=0;channel<4;++channel)property((i.labelFrom-1)*channels[channel],(i.labelTo-1)*channels[channel],i.labelSeconds,0,
+                [&](auto value){i.outlineColor->SetMatrixElement(1,channel,value);});}
+        for(int n=0;n<2;++n){auto&layer=i.outline[n];if(!layer.body)continue;float pad=n?i.gap:i.Outset();
+            PoseProperty(i,{0,0,1,0},2*pad,[&](auto value){layer.scale->SetScaleX(value);layer.clip->SetRight(value);},join);
+            PoseProperty(i,{0,0,0,1},2*pad,[&](auto value){layer.scale->SetScaleY(value);layer.clip->SetBottom(value);},join);
+            property(i.radiusFrom+pad,i.radiusTo+pad,i.radiusSeconds,i.radiusDelay,[&](auto value){SetClipCorners(layer.clip.Get(),value);});
+            PoseProperty(i,{0,0,.5,0},-i.target.w*.5-i.Outset(),[&](auto value){layer.title->SetOffsetX(value);},join);
+            PoseProperty(i,{0,0,0,1},-v.dpi-i.Outset(),[&](auto value){layer.title->SetOffsetY(value);},join);
+            property(i.labelFrom,i.labelTo,i.labelSeconds,0,[&](auto value){layer.titleOpacity->SetOpacity(value);});
+        }
+    }
+    void SyncDecorations(View&v,Item&i){
+        // Lazy creation joins the existing absolute timeline, including the
+        // independent caption fade and corner radius, without restarting it.
+        if(phase==Phase::Settled){SetOutlinePose(v,i,i.target,OverviewRadius(v,i.target),1.f);
+            i.buttons->SetOffsetX(float(i.target.w)-ButtonsWidth(v,i)-CloseInset(v));return;}
+        AnimateOutline(v,i,true);
+        PoseProperty(i,{0,0,1,0},-ButtonsWidth(v,i)-CloseInset(v),[&](auto value){i.buttons->SetOffsetX(value);},true);
     }
     Box CurrentTaskbarBox(const View&v,double now)const{
         const auto&bar=v.taskbar;if(phase==Phase::Hidden)return bar.shown;if(phase==Phase::Settled)return bar.hidden;
@@ -2367,14 +2477,14 @@ public:
             bar.position->SetOffsetX(float(bar.to.x));bar.position->SetOffsetY(float(bar.to.y));SetTaskbarShadowEdge(*v,float(TaskbarShadowEdge(*v,bar.to)));}
         for(auto&v:views)for(auto&i:v->items){
             Box b=Mix(ExitPose(i),i.target,p);i.position->SetOffsetX(float(b.x));i.position->SetOffsetY(float(b.y));
+            i.flight={};
             i.scale->SetScaleX(float(b.w/i.pixels.cx));i.scale->SetScaleY(float(b.h/i.pixels.cy));
             i.clip->SetRight(float(b.w));i.clip->SetBottom(float(b.h));
-            if(i.borderScale){i.borderScale->SetScaleX(float(b.w+2*i.Outset())/i.borderWidth);i.borderScale->SetScaleY(float(b.h+TitleProtrusion(*v,i)+2*i.Outset())/i.borderHeight);}
             if(i.buttons)i.buttons->SetOffsetX(float(b.w)-ButtonsWidth(*v,i)-CloseInset(*v));
             if(i.label){i.label->SetOffsetX(float((b.w-i.target.w)*.5));i.label->SetOffsetY(float(b.h-v->dpi));i.labelEffect->SetOpacity(float(p));}
             i.labelFrom=i.labelTo=p;i.labelSeconds=0;
             float radius=float(ExitRadius(*v,i)+(OverviewRadius(*v,i.target)-ExitRadius(*v,i))*p);
-            SetCorners(i,radius);i.radiusFrom=i.radiusTo=radius;i.radiusDelay=i.radiusSeconds=0;i.motionFrom=i.motionTo=b;
+            SetCorners(i,radius);SetOutlinePose(*v,i,b,radius,float(p));i.radiusFrom=i.radiusTo=radius;i.radiusDelay=i.radiusSeconds=0;i.motionFrom=i.motionTo=b;
             i.shadowFrom=i.shadowTo=phase==Phase::Closing&&p==0&&(!i.minimized||i.source==chosen)?1:0;
             i.shadowDelay=i.shadowSeconds=0;
             if(i.shadow.root){i.shadow.opacity->SetOpacity(float(i.shadowTo));
@@ -2402,15 +2512,16 @@ public:
             auto animation=MakeAnimation(a,b,duration,delay);if(!animation){setter(float(b));return;}
             LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
         };
-        property(i.motionFrom.w/i.shadow.pixels.cx,i.motionTo.w/i.shadow.pixels.cx,seconds,0,[&](auto value){i.shadow.scale->SetScaleX(value);});
-        property(i.motionFrom.h/i.shadow.pixels.cy,i.motionTo.h/i.shadow.pixels.cy,seconds,0,[&](auto value){i.shadow.scale->SetScaleY(value);});
+        PoseProperty(i,{0,0,1./i.shadow.pixels.cx,0},0,[&](auto value){i.shadow.scale->SetScaleX(value);},join);
+        PoseProperty(i,{0,0,0,1./i.shadow.pixels.cy},0,[&](auto value){i.shadow.scale->SetScaleY(value);},join);
         property(i.shadowFrom,i.shadowTo,i.shadowSeconds,i.shadowDelay,[&](auto value){i.shadow.opacity->SetOpacity(value);});
     }
-    Box CurrentBox(const Item&i,double fraction)const{
+    Box CurrentBox(const Item&i,double fraction,double u=-1)const{
         if(phase==Phase::Hidden)return HiddenPose(i);if(phase==Phase::Settled)return i.target;
+        if(i.flight.active){if(u<0){double lo=0,hi=1;for(int n=0;n<40;++n){double mid=(lo+hi)*.5;if(Curve(mid)<fraction)lo=mid;else hi=mid;}u=(lo+hi)*.5;}return FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds);}
         return Mix(i.motionFrom,i.motionTo,fraction);
     }
-    Box CurrentBox(const Item&i)const{return CurrentBox(i,MotionFraction());}
+    Box CurrentBox(const Item&i)const{double u=seconds<=0?1:(Now()-start)/seconds;return CurrentBox(i,Curve(u),u);}
     void CaptureMotion(){
         const double now=Now(),t=MotionFraction(now);
         captureActive=phase==Phase::Opening||phase==Phase::Closing;
@@ -2419,8 +2530,11 @@ public:
             bar.capturedFrom=bar.from;bar.capturedTo=bar.to;bar.capturedDelay=bar.delay;bar.from=CurrentTaskbarBox(*v,now);}
         for(auto&v:views)for(auto&i:v->items){
             i.captured={i.motionFrom,i.motionTo,i.radiusFrom,i.radiusTo,i.radiusDelay,i.radiusSeconds,i.labelFrom,i.labelTo,i.labelSeconds,i.shadowFrom,i.shadowTo,i.shadowDelay,i.shadowSeconds,captureActive};
+            i.capturedFlight=i.flight;
+            Box pose=CurrentBox(i,t,seconds<=0?1:(now-start)/seconds);
+            i.flight.velocity=captureActive?FlightSample(i.motionFrom,i.motionTo,i.flight,seconds<=0?1:(now-start)/seconds,seconds,true):Box{};
             i.radiusFrom=phase==Phase::Hidden?HiddenRadius(*v,i):phase==Phase::Settled?OverviewRadius(*v,i.target):CurrentRadius(i,now);
-            i.motionFrom=CurrentBox(i,t);i.labelFrom=CurrentLabelOpacity(i,now);i.shadowFrom=CurrentShadowOpacity(i,now);
+            i.motionFrom=pose;i.labelFrom=CurrentLabelOpacity(i,now);i.shadowFrom=CurrentShadowOpacity(i,now);
         }
     }
     void RefreshCapturedMotion(double now){
@@ -2432,7 +2546,9 @@ public:
         if(progress==captureProgress)progress=captureFrom+(captureTo-captureFrom)*t;
         for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;bar.from=Mix(bar.capturedFrom,bar.capturedTo,Curve(captureSeconds<=bar.capturedDelay?1:(elapsed-bar.capturedDelay)/(captureSeconds-bar.capturedDelay)));}
         for(auto&v:views)for(auto&i:v->items)if(std::exchange(i.captured.active,false)){const auto&c=i.captured;
-            i.motionFrom=Mix(c.from,c.to,t);
+            double u=captureSeconds<=0?1:elapsed/captureSeconds;
+            i.motionFrom=FlightSample(c.from,c.to,i.capturedFlight,u,captureSeconds);
+            i.flight.velocity=FlightSample(c.from,c.to,i.capturedFlight,u,captureSeconds,true);
             i.radiusFrom=float(c.radiusFrom+(c.radiusTo-c.radiusFrom)*Curve(c.radiusSeconds<=0?1:(elapsed-c.radiusDelay)/c.radiusSeconds));
             i.labelFrom=c.labelFrom+(c.labelTo-c.labelFrom)*Curve(c.labelSeconds<=0?1:elapsed/c.labelSeconds);
             i.shadowFrom=c.shadowFrom+(c.shadowTo-c.shadowFrom)*Curve(c.shadowSeconds<=0?1:(elapsed-c.shadowDelay)/c.shadowSeconds);
@@ -2471,6 +2587,9 @@ public:
         }
         for(auto&v:views)for(auto&i:v->items){
             Box a=i.motionFrom,b=destination==1?i.target:ExitPose(i);i.motionTo=b;
+            bool curved=i.minimized&&i.source!=chosen&&!reflow;
+            i.flight.active=curved||i.flight.active;
+            i.flight.bend=curved?(destination==1?1:-1):0;
             i.radiusTo=destination==1?OverviewRadius(*v,i.target):ExitRadius(*v,i);
             i.labelTo=destination;i.labelSeconds=(seconds+std::min(.12,seconds*.28))*.5;
             i.shadowTo=destination==0&&(!i.minimized||i.source==chosen)?1:0;
@@ -2479,21 +2598,18 @@ public:
             i.radiusDelay=destination==0&&i.shadow.root?i.shadowDelay:0;
             i.radiusSeconds=seconds-i.radiusDelay;
             AnimateShadow(i);
-            Property(a.x,b.x,[&](auto value){i.position->SetOffsetX(value);});
-            Property(a.y,b.y,[&](auto value){i.position->SetOffsetY(value);});
-            Property(a.w/i.pixels.cx,b.w/i.pixels.cx,[&](auto value){i.scale->SetScaleX(value);});
-            Property(a.h/i.pixels.cy,b.h/i.pixels.cy,[&](auto value){i.scale->SetScaleY(value);});
-            Property(a.w,b.w,[&](auto value){i.clip->SetRight(value);});
-            Property(a.h,b.h,[&](auto value){i.clip->SetBottom(value);});
+            PoseProperty(i,{1,0,0,0},0,[&](auto value){i.position->SetOffsetX(value);});
+            PoseProperty(i,{0,1,0,0},0,[&](auto value){i.position->SetOffsetY(value);});
+            PoseProperty(i,{0,0,1./i.pixels.cx,0},0,[&](auto value){i.scale->SetScaleX(value);});
+            PoseProperty(i,{0,0,0,1./i.pixels.cy},0,[&](auto value){i.scale->SetScaleY(value);});
+            PoseProperty(i,{0,0,1,0},0,[&](auto value){i.clip->SetRight(value);});
+            PoseProperty(i,{0,0,0,1},0,[&](auto value){i.clip->SetBottom(value);});
             Property(i.radiusFrom,i.radiusTo,[&](auto value){SetCorners(i,value);},i.radiusSeconds,i.radiusDelay);
-            if(i.borderAttached){
-                Property((a.w+2*i.Outset())/i.borderWidth,(b.w+2*i.Outset())/i.borderWidth,[&](auto value){i.borderScale->SetScaleX(value);});
-                Property((a.h+TitleProtrusion(*v,i)+2*i.Outset())/i.borderHeight,(b.h+TitleProtrusion(*v,i)+2*i.Outset())/i.borderHeight,[&](auto value){i.borderScale->SetScaleY(value);});
-            }
-            if(i.buttonsAttached)Property(a.w-ButtonsWidth(*v,i)-CloseInset(*v),b.w-ButtonsWidth(*v,i)-CloseInset(*v),[&](auto value){i.buttons->SetOffsetX(value);});
+            if(i.borderAttached)AnimateOutline(*v,i);
+            if(i.buttonsAttached)PoseProperty(i,{0,0,1,0},-ButtonsWidth(*v,i)-CloseInset(*v),[&](auto value){i.buttons->SetOffsetX(value);});
             if(i.label){
-                Property((a.w-i.target.w)*.5,(b.w-i.target.w)*.5,[&](auto value){i.label->SetOffsetX(value);});
-                Property(a.h-v->dpi,b.h-v->dpi,[&](auto value){i.label->SetOffsetY(value);});
+                PoseProperty(i,{0,0,.5,0},-i.target.w*.5,[&](auto value){i.label->SetOffsetX(value);});
+                PoseProperty(i,{0,0,0,1},-v->dpi,[&](auto value){i.label->SetOffsetY(value);});
                 Property(i.labelFrom,i.labelTo,[&](auto value){i.labelEffect->SetOpacity(value);},i.labelSeconds);
             }
         }
@@ -2510,6 +2626,7 @@ public:
         for(auto&e:animations)e.animation->SetAbsoluteBeginTime(begin);
         HRESULT hr=device->Commit();if(FAILED(hr)){Log(L"Animate",hr);End(true);return;}
         animations.clear();animationIndex.clear();
+        SyncHoverTimer();
         if(seconds<=0){FinishTransition();return;}
         Schedule(std::max(0.,start+seconds-Now())+frameSeconds);
     }
@@ -2518,7 +2635,7 @@ public:
         if(phase==Phase::Closing)RefreshRestoredGeometry(false);
         progress=to;StaticPose(to);if(phase==Phase::Opening)DetachHiddenShadows();device->Commit();AnimationClock(false);
         if(phase==Phase::Closing){End(true);return;}
-        phase=Phase::Settled;
+        phase=Phase::Settled;SyncHoverTimer();PostMessage(controller,kRefreshHover,0,0);
     }
     static BOOL CALLBACK CollectZOrder(HWND hwnd,LPARAM p){reinterpret_cast<std::vector<HWND>*>(p)->push_back(hwnd);return TRUE;}
     void FollowNativeZOrder(HWND preferred=nullptr){
@@ -2666,6 +2783,7 @@ public:
         ReconcileWindowStates(true);
     }
     void End(bool restore,bool idle=true){
+        if(hoverTimer){KillTimer(controller,kHoverTimer);hoverTimer=false;}
         AnimationClock(false);captureActive=false;
         ResetGesture();RemoveProp(controller,kOverviewProperty);
         if(timer)CancelWaitableTimer(timer);idleTimer=false;
@@ -2703,18 +2821,50 @@ public:
             else{idleTimer=true;Schedule(60);}
         }
     }
-    int Hit(const View&v,POINT p){
-        const double fraction=MotionFraction();
-        auto hit=[&](int n){const auto&i=v.items[n];Box b=CurrentBox(i,fraction);
-            if(p.x>=b.x&&p.x<b.right()&&p.y>=b.y&&p.y<b.bottom())return true;
+    static bool RoundedHit(Box b,double r,POINT p){
+        if(p.x<b.x||p.x>=b.right()||p.y<b.y||p.y>=b.bottom())return false;
+        r=std::clamp(r,0.,std::min(b.w,b.h)*.5);
+        double dx=p.x-std::clamp(double(p.x),b.x+r,b.right()-r),dy=p.y-std::clamp(double(p.y),b.y+r,b.bottom()-r);
+        return dx*dx+dy*dy<=r*r;
+    }
+    int HitAt(const View&v,POINT p,double now){
+        const double u=seconds<=0?1:(now-start)/seconds,fraction=Curve(u);
+        auto hit=[&](int n){if(n<0||size_t(n)>=v.items.size())return false;const auto&i=v.items[n];Box b=CurrentBox(i,fraction,u);
+            if(RoundedHit(b,phase==Phase::Settled?OverviewRadius(v,b):CurrentRadius(i,now),p))return true;
+            if(!i.label||(phase!=Phase::Settled&&CurrentLabelOpacity(i,now)<=.01))return false;
             double x=b.x+(b.w-i.target.w)*.5,y=b.bottom()-v.dpi;
             double r=TitleShoulderRadius(v,i),dy=std::clamp(y+v.dpi+r-p.y,0.,r);
             double flare=r-std::sqrt(std::max(0.,r*r-dy*dy));
-            return i.label&&p.x>=x+i.titleLeft-flare&&p.x<x+i.titleRight+flare&&p.y>=y&&p.y<y+i.titleHeight;
+            if(p.x<x+i.titleLeft-flare||p.x>=x+i.titleRight+flare||p.y<y||p.y>=y+i.titleHeight)return false;
+            double lower=std::min({6.*v.dpi,double(i.titleRight-i.titleLeft)*.5,double(i.titleHeight)*.5});
+            if(p.y<y+i.titleHeight-lower)return true;
+            return RoundedHit({x+i.titleLeft,y,double(i.titleRight-i.titleLeft),double(i.titleHeight)},lower,p);
         };
         if(!v.hitOrder.empty()){for(int n:v.hitOrder)if(hit(n))return n;}
         else for(size_t n=0;n<v.items.size();++n)if(hit(int(n)))return int(n);
         return -1;
+    }
+    int Hit(const View&v,POINT p){return HitAt(v,p,Now());}
+    void SyncHoverTimer(){
+        // Only hit testing needs a short-lived motion timer. Geometry remains
+        // entirely on the compositor; settled/hidden scenes have no hover poll.
+        bool needed=phase==Phase::Opening&&seconds>0&&!keyboardSelection&&!gestureToken;
+        if(needed&&!hoverTimer&&controller)hoverTimer=SetTimer(controller,kHoverTimer,16,nullptr)!=0;
+        else if(!needed&&hoverTimer){KillTimer(controller,kHoverTimer);hoverTimer=false;}
+    }
+    void HoverAt(POINT screen,HWND surface,bool pointerInput=false){
+        if(building||gestureToken||(phase!=Phase::Opening&&phase!=Phase::Settled))return;
+        if(keyboardSelection&&(!pointerInput||(screen.x==lastPointer.x&&screen.y==lastPointer.y)))return;
+        keyboardSelection=false;lastPointer=screen;SyncHoverTimer();
+        for(auto&v:views)if(v->hwnd==surface&&PtInRect(&v->bounds,screen)){
+            POINT point{screen.x-v->bounds.left,screen.y-v->bounds.top};int index=Hit(*v,point);
+            Select(index>=0?v->items[index].source:nullptr);
+            if(phase==Phase::Hidden)return;HoverButtons(*v,index,point,pointerInput);return;
+        }
+        Select(nullptr);
+    }
+    void RefreshHover(bool pointerInput=false){
+        POINT screen{};if(GetCursorPos(&screen))HoverAt(screen,WindowFromPoint(screen),pointerInput);SyncHoverTimer();
     }
     // Gesture selection uses final layout coordinates, so opening animations do
     // not move the target out from under a held gesture.
@@ -2801,11 +2951,11 @@ public:
     void NavigateKeyboard(UINT key){
         if(building||gestureToken||pressedButtonSource||
            (phase!=Phase::Opening&&phase!=Phase::Settled))return;
-        GetCursorPos(&lastPointer);keyboardSelection=true;
+        GetCursorPos(&lastPointer);keyboardSelection=true;SyncHoverTimer();
         Select(KeyboardChoice(key));
     }
     void RestoreKeyboardSelection(HWND candidate){
-        if(!keyboardSelection&&!gestureToken)return;
+        if(!keyboardSelection&&!gestureToken){PostMessage(controller,kRefreshHover,0,0);return;}
         for(auto&v:views)for(auto&i:v->items)if(i.source==candidate){Select(candidate);return;}
         Select(KeyboardStart());
     }
@@ -2872,11 +3022,11 @@ public:
     void Select(HWND source){
         if(phase==Phase::Closing||phase==Phase::Hidden)return;
         if(selectedSource==source)return;ClearSelection();
-        selectedSource=source;
         for(auto&v:views)for(size_t n=0;n<v->items.size();++n){auto&i=v->items[n];if(i.source!=source)continue;
             if((!i.borderSurface||i.borderColor!=accentColor)&&!CreateOutline(*v,i)){End(false);return;}
             if(!PrepareButtons(*v,i)){End(false);return;}
             SyncDecorations(*v,i);
+            selectedSource=source;
             i.position->AddVisual(i.border.Get(),FALSE,i.label?i.label.Get():i.content.Get());i.borderAttached=true;i.borderEffect->SetOpacity(1.f);v->selected=int(n);
             i.position->AddVisual(i.buttons.Get(),FALSE,nullptr);i.buttonsAttached=true;
         }
@@ -2907,6 +3057,8 @@ public:
         if(msg==WM_NCCREATE){auto cs=reinterpret_cast<CREATESTRUCT*>(lp);if(cs->lpCreateParams)SetWindowLongPtr(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(cs->lpCreateParams));}
         auto v=reinterpret_cast<View*>(GetWindowLongPtr(hwnd,GWLP_USERDATA));
         if(building){
+            if(msg==WM_MOUSEMOVE||msg==WM_MOUSELEAVE||msg==kRefreshHover||(msg==WM_TIMER&&wp==kHoverTimer))return 0;
+            if(msg>=WM_LBUTTONDOWN&&msg<=WM_MBUTTONDBLCLK){leftPress={};middlePress={};rightPress={};pressedButtonSource=nullptr;pressedButton=WindowButton::None;if(GetCapture()==hwnd)ReleaseCapture();return 0;}
             if(msg==kWindowStateChanged){deferredWindowState=true;return 0;}
             if(msg==kTaskbarOrder){deferredTaskbar=true;return 0;}
             if(msg==kSceneChanged){HWND source=reinterpret_cast<HWND>(wp);if(std::find(deferredSceneChanges.begin(),deferredSceneChanges.end(),source)==deferredSceneChanges.end())deferredSceneChanges.push_back(source);return 0;}
@@ -2921,6 +3073,8 @@ public:
             if(msg==kSettings||msg==kNativeTaskView){deferredCommand=msg;return 0;}
         }
         switch(msg){
+        case kRefreshHover:RefreshHover();return 0;
+        case WM_TIMER:if(wp==kHoverTimer)RefreshHover();return 0;
         case WM_HOTKEY:if(wp==2)PostMessage(controller,kNativeTaskView,0,0);return 0;
         case kShellTaskView:{
             if(!settings.winTab)return 0;
@@ -2970,21 +3124,26 @@ public:
         case kDismiss:if(!building&&phase!=Phase::Hidden&&(wp||(phase!=Phase::Closing&&!IsOurWindow(GetForegroundWindow()))))End(false);return 0;
         case kAccentChanged:case WM_DWMCOLORIZATIONCOLORCHANGED:if(hwnd==controller)RefreshAccent();return 0;
         case WM_THEMECHANGED:desktopCache.clear();if(hwnd==controller)RefreshAccent();return 0;
-        case WM_DISPLAYCHANGE:case WM_DPICHANGED:case WM_SETTINGCHANGE:desktopCache.clear();if(!building&&phase!=Phase::Hidden)PostMessage(controller,kDismiss,1,0);return 0;
+        case WM_DISPLAYCHANGE:case WM_DPICHANGED:case WM_SETTINGCHANGE:desktopCache.clear();taskbarOrder.Refresh();if(!building&&phase!=Phase::Hidden)PostMessage(controller,kDismiss,1,0);return 0;
         case WM_QUERYENDSESSION:return TRUE;
         case WM_ENDSESSION:if(wp)SetEvent(g_stopEvent);return 0;
         case WM_ERASEBKGND:return 1;
         case WM_PAINT:{PAINTSTRUCT ps;BeginPaint(hwnd,&ps);EndPaint(hwnd,&ps);if(!building&&d3d&&FAILED(d3d->GetDeviceRemovedReason())){End(false,false);ReleaseDevice();PostMessage(controller,kWarmup,0,0);}return 0;}
-        case WM_MOUSEMOVE:if(!gestureToken&&v&&(phase==Phase::Settled||phase==Phase::Opening)){POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},screen=point;ClientToScreen(hwnd,&screen);
-            if(keyboardSelection&&screen.x==lastPointer.x&&screen.y==lastPointer.y)return 0;
-            keyboardSelection=false;lastPointer=screen;
-            int i=Hit(*v,point);HWND hover=i>=0?v->items[i].source:nullptr;if(selectedSource!=hover)Select(hover);
-            if(phase!=Phase::Hidden)HoverButtons(*v,i,point);TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);}return 0;
-        case WM_MOUSELEAVE:if(!gestureToken&&!keyboardSelection&&v&&v->selected>=0)Select(nullptr);return 0;
+        case WM_MOUSEMOVE:if(v){RefreshHover(true);
+            // Arm only from real pointer input. Re-arming from WM_MOUSELEAVE,
+            // timer or scene refresh can immediately enqueue another leave
+            // notification and starve input/animation completion on Windows.
+            if(!gestureToken&&(phase==Phase::Opening||phase==Phase::Settled)){
+                TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);
+            }}return 0;
+        case WM_MOUSELEAVE:if(v)RefreshHover();return 0;
         case WM_LBUTTONDOWN:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int i=Hit(*v,point);
-            rightPress={};
+            rightPress={};leftPress={};pressedButtonSource=nullptr;pressedButton=WindowButton::None;
+            // Capture transfer sends WM_CAPTURECHANGED synchronously to the
+            // old overview. Record this press after its cancellation handler.
+            SetCapture(hwnd);
             leftPress={hwnd,i<0?nullptr:v->items[i].source,i<0?0:v->items[i].sourceProcess};
-            pressedButton=ButtonAt(*v,i,point);pressedButtonSource=pressedButton==WindowButton::None?nullptr:leftPress.source;SetCapture(hwnd);}return 0;
+            pressedButton=ButtonAt(*v,i,point);pressedButtonSource=pressedButton==WindowButton::None?nullptr:leftPress.source;}return 0;
         case WM_LBUTTONUP:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int i=Hit(*v,point);
             auto press=std::exchange(leftPress,LeftPress{});
             HWND pressed=std::exchange(pressedButtonSource,nullptr);auto button=std::exchange(pressedButton,WindowButton::None);if(GetCapture()==hwnd)ReleaseCapture();
@@ -2993,14 +3152,15 @@ public:
             if(pressed){if(i>=0&&v->items[i].source==pressed&&ButtonAt(*v,i,point)==button){if(button==WindowButton::Close)RequestClose(v->items[i]);else if(button==WindowButton::Minimize)RequestMinimize(v->items[i]);}}
             else if(ButtonAt(*v,i,point)==WindowButton::None)Close(i<0?nullptr:v->items[i].source);}return 0;
         case WM_MBUTTONDOWN:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){
-            rightPress={};
+            rightPress={};leftPress={};pressedButtonSource=nullptr;pressedButton=WindowButton::None;
             POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int index=Hit(*v,point);middlePress={};
-            if(index>=0&&!(wp&MK_CONTROL)){const auto&i=v->items[index];middlePress={i.source,i.sourceProcess,(wp&MK_SHIFT)!=0};SetCapture(hwnd);}
+            if(index>=0&&!(wp&MK_CONTROL)){SetCapture(hwnd);const auto&i=v->items[index];middlePress={hwnd,i.source,i.sourceProcess,(wp&MK_SHIFT)!=0};}
         }return 0;
         case WM_MBUTTONUP:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){
             POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int index=Hit(*v,point);auto pressed=std::exchange(middlePress,MiddlePress{});
             if(GetCapture()==hwnd)ReleaseCapture();
-            if(pressed.source&&index>=0&&v->items[index].source==pressed.source){
+            RECT client{};GetClientRect(hwnd,&client);
+            if(pressed.view==hwnd&&PtInRect(&client,point)&&pressed.source&&index>=0&&v->items[index].source==pressed.source){
                 if(pressed.group)RequestCloseGroup(pressed.source,pressed.process);else RequestClose(pressed.source,pressed.process);
             }
         }return 0;
@@ -3009,7 +3169,7 @@ public:
             rightPress={};leftPress={};middlePress={};pressedButtonSource=nullptr;pressedButton=WindowButton::None;
             // Moving capture between overview monitors synchronously clears the
             // old press. Record the new target only after that notification.
-            if(index>=0){SetCapture(hwnd);const auto&i=v->items[index];rightPress={hwnd,i.source,i.sourceProcess,IsIconic(i.source)!=FALSE};}
+            if(index>=0){SetCapture(hwnd);const auto&i=v->items[index];rightPress={hwnd,i.source,i.sourceProcess,IsIconic(i.source)!=FALSE,(wp&MK_SHIFT)!=0};}
         }return 0;
         case WM_RBUTTONUP:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){
             POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int index=Hit(*v,point);auto pressed=std::exchange(rightPress,RightPress{});
@@ -3018,7 +3178,8 @@ public:
             if(pressed.view!=hwnd||!PtInRect(&client,point)||index<0||v->items[index].source!=pressed.source)return 0;
             DWORD process=0;if(!GetWindowThreadProcessId(pressed.source,&process)||(pressed.process&&process!=pressed.process)||
                 (IsIconic(pressed.source)!=FALSE)!=pressed.minimized)return 0;
-            if(pressed.minimized)RequestRestoreInOverview(v->items[index]);else RequestMinimize(v->items[index]);
+            if(pressed.minimizeOthers)RequestMinimizeOthers(pressed.source,pressed.process);
+            else if(pressed.minimized)RequestRestoreInOverview(v->items[index]);else RequestMinimize(v->items[index]);
         }return 0;
         case WM_CANCELMODE:if(GetCapture()==hwnd)ReleaseCapture();[[fallthrough]];
         case WM_CAPTURECHANGED:pressedButtonSource=nullptr;pressedButton=WindowButton::None;leftPress={};middlePress={};rightPress={};return 0;
