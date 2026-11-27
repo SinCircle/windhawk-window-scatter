@@ -30,7 +30,9 @@ std::wstring SymbolIdentityText(const ModuleIdentity&identity);
 struct Preferences {
     bool enabled=true;
     int duration=666,memory=0;
-    bool foldTaskbar=true;
+    bool foldTaskbar=true,replaceBackground=true;
+    void SetBackground(bool enabled){replaceBackground=enabled;if(!enabled)foldTaskbar=false;}
+    void SetFoldTaskbar(bool enabled){foldTaskbar=enabled;if(enabled)replaceBackground=true;}
 };
 Preferences LoadPreferences(const wchar_t*key=kRegistry);
 bool SavePreferences(const Preferences&prefs,const wchar_t*key=kRegistry);

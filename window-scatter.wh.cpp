@@ -132,9 +132,13 @@ https://github.com/ramensoftware/windhawk/wiki/Mods-as-tools:-Running-mods-in-a-
 - durationMs: 320
   $name: Animation duration (ms)
   $description: Non-linear motion executed by DirectComposition. 0 disables animation.
-- foldTaskbar: true
-  $name: 折叠任务栏 / Fold taskbar
-  $description: 进入总览时沿屏幕边缘收起任务栏，退出时恢复。关闭后任务栏画面保持原位，不改变 Windows 的自动隐藏设置。
+- backgroundMode: fold
+  $name: 背景与任务栏 / Background and taskbar
+  $description: 默认用壁纸遮住原窗口并折叠任务栏。也可保持任务栏原位，或保留原背景以省去壁纸准备。折叠任务栏必须同时替换背景，避免原任务栏透出。不改变 Windows 的自动隐藏设置。
+  $options:
+  - native: 保留原背景与任务栏 / Original background and taskbar
+  - wallpaper: 替换背景，保留任务栏 / Wallpaper with fixed taskbar
+  - fold: 替换背景并折叠任务栏 / Wallpaper with folding taskbar
 - memoryMode: auto
   $name: 内存模式 / Memory mode
   $description: 自动：内存不足时在退出总览后释放图形资源。常驻：优先响应速度。省内存：每次退出后释放，下次打开需要重新初始化。
@@ -911,6 +915,28 @@ static std::vector<Box> Layout(const std::vector<Box>&src,Box area,double gap,do
     if(slots)*slots=SavePositions(src,area);
     return fit.boxes.empty()?seed:fit.boxes;
 }
+// Cache only the pure initial layout, never a previous scene's animated or
+// locally adjusted positions. Every geometry input is part of the exact key;
+// taskbar coordinates and HWNDs remain freshly queried on every opening.
+struct OpeningLayouts {
+    struct Entry {std::vector<double> key;std::vector<Box> boxes;};
+    std::vector<Entry> entries;
+    void Clear(){entries.clear();}
+    std::vector<Box> Solve(const std::vector<Box>&src,Box area,double gap,double caption,std::vector<LayoutSlot>*slots){
+        // Bound both entry count and per-entry storage (under 170 KiB total).
+        if(src.empty()||src.size()>512)return Layout(src,area,gap,caption,slots);
+        std::vector<double> key{area.x,area.y,area.w,area.h,gap,caption};key.reserve(6+4*src.size());
+        for(const auto&b:src)key.insert(key.end(),{b.x,b.y,b.w,b.h});
+        auto found=std::find_if(entries.begin(),entries.end(),[&](const Entry&e){return e.key==key;});
+        if(found!=entries.end()){
+            if(slots)*slots=SavePositions(src,area);
+            std::rotate(found,found+1,entries.end());return entries.back().boxes;
+        }
+        auto boxes=Layout(src,area,gap,caption,slots);
+        if(!boxes.empty()){if(entries.size()==4)entries.erase(entries.begin());entries.push_back({std::move(key),boxes});}
+        return boxes;
+    }
+};
 static std::vector<Box> StableLayout(const std::vector<Box>&src,const std::vector<Box>&anchors,Box area,double gap,double caption,
         const std::vector<LayoutSlot>&previous={},std::vector<LayoutSlot>*next=nullptr,bool liveReflow=true){
     if(src.empty()||area.w<=0||area.h<=0)return {};
@@ -971,36 +997,91 @@ static std::vector<Box> StableLayout(const std::vector<Box>&src,const std::vecto
     return best.boxes.empty()?Layout(src,area,gap,caption,next):best.boxes;
 }
 
+// Every animated property uses this same finite, zero-end-velocity timing.
 static double Curve(double t) {
     t=std::clamp(t,0.0,1.0);
-    return (1-(1+9*t)*std::exp(-9*t))/(1-10*std::exp(-9.0));
+    double endSlope=81*std::exp(-9.0)/(1-10*std::exp(-9.0));
+    return (1-(1+9*t)*std::exp(-9*t))/(1-10*std::exp(-9.0))+endSlope*t*t*t*(1-t);
 }
-static double CurveDerivative(double t){return 81*t*std::exp(-9*t)/(1-10*std::exp(-9.0));}
-
-struct Flight {bool active=false;int bend=0;Box velocity{};};
-// One analytic trajectory for the whole flight, starting vertically on opening.
-// A decaying velocity term carries momentum across interruptions.
-// The endpoint correction makes the damped timing stop with zero velocity.
-static Box FlightSample(Box a,Box b,const Flight&f,double u,double duration,bool derivative=false){
-    u=std::clamp(u,0.,1.);double p=Curve(u),dp=CurveDerivative(u),d=CurveDerivative(1);
-    if(f.active){p+=d*u*u*u*(1-u);dp+=d*(3*u*u-4*u*u*u);}
-    double h=p,dh=1;
-    if(f.bend==1){h=p*p;dh=2*p;}
-    // A pronounced cubic bow with a diagonal end tangent: Bezier controls at
-    // (0.70, 1/3) and (0.85, 2/3) in normalized horizontal/vertical progress.
-    // Horizontal travel remains active all the way to the taskbar.
-    if(f.bend==-1){h=p+.55*p*(1-p)*(2-p);dh=2.1-3.3*p+1.65*p*p;}
-    double r=u*std::pow(1-u,3),dr=std::pow(1-u,2)*(1-4*u);
-    if(derivative){
-        if(duration<=0||u>=1)return {};
-        Box v{(b.x-a.x)*dh*dp/duration,(b.y-a.y)*dp/duration,(b.w-a.w)*dh*dp/duration,(b.h-a.h)*dp/duration};
-        if(f.active){v.x+=f.velocity.x*dr;v.y+=f.velocity.y*dr;v.w+=f.velocity.w*dr;v.h+=f.velocity.h*dr;}return v;
+static double CurveDerivative(double t){
+    if(t<=0||t>=1)return 0;
+    double endSlope=81*std::exp(-9.0)/(1-10*std::exp(-9.0));
+    return 81*t*std::exp(-9*t)/(1-10*std::exp(-9.0))+endSlope*(3*t*t-4*t*t*t);
+}
+enum class MotionPath{Direct,Depart,Return};
+struct MotionSample{double value=0,velocity=0;};
+struct Motion {
+    double from=0,to=0,velocity=0,duration=0,delay=0;
+    MotionPath path=MotionPath::Direct;
+    double lower=-HUGE_VAL,upper=HUGE_VAL;
+    static Motion Still(double value){return {value,value};}
+    double EndTime()const{return delay+duration;}
+    bool Moving()const{return duration>0&&(std::abs(to-from)>.00001||std::abs(velocity)>.00001);}
+    MotionSample Sample(double elapsed)const{
+        if(duration<=0||elapsed>=EndTime())return {to,0};
+        if(elapsed<delay)return {from,0};
+        double u=std::clamp((elapsed-delay)/duration,0.,1.),p=Curve(u),dp=CurveDerivative(u);
+        // Path shape is independent of the shared clock and interruption rule.
+        double h=p,dh=1;
+        if(path==MotionPath::Depart){h=p*p;dh=2*p;}
+        if(path==MotionPath::Return){h=p+.55*p*(1-p)*(2-p);dh=2.1-3.3*p+1.65*p*p;}
+        double value=from+(to-from)*h,slope=(to-from)*dh*dp;
+        if(velocity*(to-from)>0){
+            // Momentum toward the target advances its remaining distance
+            // monotonically. Adding a free velocity offset here would overshoot
+            // on a same-target reflow whose destination is already nearby.
+            double rate=velocity*duration/(to-from),decay=std::exp(-rate*u);
+            return {to-(to-value)*decay,(slope+rate*(to-value))*decay/duration};
+        }
+        double carry=u*std::pow(1-u,3),carrySlope=std::pow(1-u,2)*(1-4*u);
+        double direction=velocity<0?-1:1,boundary=velocity<0?lower:upper;
+        if(std::isfinite(boundary)&&velocity!=0){
+            // Fade momentum into the available physical range, retaining its
+            // initial derivative. Unlike clipping, this remains smooth at 0/1
+            // opacity or zero size. q*u*exp(-q*u) never exceeds 1/e.
+            double room=direction*(boundary-from),remaining=direction*(boundary-value);
+            if(room<=0){carry=carrySlope=0;}
+            else{double q=std::abs(velocity)*duration/room,decay=std::exp(-q*u)/room;
+                carrySlope=decay*(carrySlope*remaining+carry*(-direction*slope-q*remaining));
+                carry*=remaining*decay;}
+        }
+        return {value+velocity*duration*carry,slope/duration+velocity*carrySlope};
     }
-    // Width shares horizontal progress, so neighbouring cards cannot expand
-    // into one another while their centres are still travelling vertically.
-    Box pose=Mix(a,b,p);pose.x=a.x+(b.x-a.x)*h;pose.w=a.w+(b.w-a.w)*h;
-    if(f.active){pose.x+=f.velocity.x*duration*r;pose.y+=f.velocity.y*duration*r;pose.w+=f.velocity.w*duration*r;pose.h+=f.velocity.h*duration*r;}return pose;
-}
+    Motion Retarget(double target,double seconds,double elapsed,MotionPath shape=MotionPath::Direct,double wait=0)const{
+        auto current=Sample(elapsed);
+        // A stagger is a rest hold, never a reason to stop an already moving channel.
+        wait=std::abs(current.velocity)>.00001?0:std::clamp(wait,0.,seconds);
+        return {current.value,target,current.velocity,seconds-wait,wait,shape,lower,upper};
+    }
+    Motion Bounded(double minimum,double maximum)const{Motion result=*this;result.lower=minimum;result.upper=maximum;return result;}
+    Motion Scaled(double scale,double offset=0)const{
+        if(scale==0)return Still(offset);
+        Motion result=*this;result.from=from*scale+offset;result.to=to*scale+offset;result.velocity*=scale;
+        result.lower=(scale>0?lower:upper)*scale+offset;result.upper=(scale>0?upper:lower)*scale+offset;return result;
+    }
+    std::array<double,8> Key()const{return {from,to,velocity,duration,delay,double(path),lower,upper};}
+};
+struct BoxMotion {
+    Motion x,y,w,h;
+    static BoxMotion Still(Box b){return {Motion::Still(b.x),Motion::Still(b.y),Motion::Still(b.w).Bounded(0,HUGE_VAL),Motion::Still(b.h).Bounded(0,HUGE_VAL)};}
+    Box From()const{return {x.from,y.from,w.from,h.from};}
+    Box To()const{return {x.to,y.to,w.to,h.to};}
+    Box Value(double elapsed)const{return {x.Sample(elapsed).value,y.Sample(elapsed).value,w.Sample(elapsed).value,h.Sample(elapsed).value};}
+    Box Velocity(double elapsed)const{return {x.Sample(elapsed).velocity,y.Sample(elapsed).velocity,w.Sample(elapsed).velocity,h.Sample(elapsed).velocity};}
+    BoxMotion Retarget(Box target,double seconds,double elapsed,MotionPath horizontal=MotionPath::Direct,double delay=0)const{
+        // Width and horizontal position share a path, preserving adjacent-card clearance.
+        return {x.Retarget(target.x,seconds,elapsed,horizontal,delay),y.Retarget(target.y,seconds,elapsed,MotionPath::Direct,delay),
+            w.Retarget(target.w,seconds,elapsed,horizontal,delay),h.Retarget(target.h,seconds,elapsed,MotionPath::Direct,delay)};
+    }
+};
+// Deliberate choreography lives here; rendering and sampling contain no scene-specific timing.
+struct MotionStyle {
+    static double Duration(int milliseconds,double remaining,bool reflow){return milliseconds*.001*(reflow?1.:std::clamp(remaining,0.,1.));}
+    static double Caption(double seconds){return (seconds+std::min(.12,seconds*.28))*.5;}
+    static double TaskbarDelay(double seconds,bool openingAtRest){return openingAtRest?seconds*.12:0;}
+    static double ShadowDelay(double seconds,bool appearingFromRest){return appearingFromRest?seconds*.65:0;}
+    static MotionPath Path(bool toTaskbar,bool opening){return toTaskbar?(opening?MotionPath::Depart:MotionPath::Return):MotionPath::Direct;}
+};
 
 enum class MemoryMode{Automatic,Resident,Saver};
 static std::wstring WindowGroupKey(HWND window){
@@ -1069,9 +1150,13 @@ public:
         if(request){CloseHandle(request);request=nullptr;}if(stop){CloseHandle(stop);stop=nullptr;}if(completed){CloseHandle(completed);completed=nullptr;}}
     ~TaskbarOrder(){Stop();}
 };
-struct Settings{bool winTab=true;int duration=320;MemoryMode memoryMode=MemoryMode::Automatic;bool foldTaskbar=true;};
+struct Settings{
+    bool winTab=true;int duration=320;MemoryMode memoryMode=MemoryMode::Automatic;
+    bool foldTaskbar=true,replaceBackground=true;
+    bool BackgroundEnabled()const{return replaceBackground||foldTaskbar;}
+};
 static std::atomic<bool> g_winTab{true};
-static std::atomic<bool> g_foldTaskbar{true};
+static std::atomic<bool> g_foldTaskbar{true},g_replaceBackground{true};
 static std::atomic<int> g_duration{320};
 static std::atomic<int> g_memoryMode{0};
 static std::atomic<HWND> g_controller{nullptr};
@@ -1132,19 +1217,9 @@ struct Item {
     ComPtr<IWICBitmap> iconBitmap;
     Box original,target,minimizedOrigin,taskbarButton;
     Box layoutAnchor;bool anchorMinimized=false;LayoutSlot anchorSlot,layoutSlot;
-    Box motionFrom,motionTo;
-    Flight flight,capturedFlight;
-    float radiusFrom=0,radiusTo=0;
-    double radiusDelay=0,radiusSeconds=0;
-    double labelFrom=0,labelTo=0,labelSeconds=0;
-    double shadowFrom=0,shadowTo=0,shadowDelay=0,shadowSeconds=0;
-    struct MotionCapture {
-        Box from,to;float radiusFrom=0,radiusTo=0;
-        double radiusDelay=0,radiusSeconds=0;
-        double labelFrom=0,labelTo=0,labelSeconds=0;
-        double shadowFrom=0,shadowTo=0,shadowDelay=0,shadowSeconds=0;
-        bool active=false;
-    } captured;
+    BoxMotion motion;
+    Motion radius=Motion::Still(0).Bounded(0,HUGE_VAL);
+    Motion labelOpacity=Motion::Still(0).Bounded(0,1),shadowOpacity=Motion::Still(0).Bounded(0,1);
     struct NativeShadow {
         NativeShadow()=default;
         NativeShadow(const NativeShadow&)=delete;
@@ -1195,7 +1270,7 @@ struct View {
     ComPtr<IDCompositionRectangleClip> shadowClip;
     ComPtr<IDCompositionSurface> wallpaperSurface;
     ComPtr<IDCompositionSurface> buttonSurfaces[2][3];
-    struct Taskbar {HWND source=nullptr;HTHUMBNAIL thumbnail=nullptr;Box shown,hidden,from,to,capturedFrom,capturedTo;double delay=0,capturedDelay=0;
+    struct Taskbar {HWND source=nullptr;HTHUMBNAIL thumbnail=nullptr;Box shown,hidden;BoxMotion motion;
         ComPtr<IDCompositionVisual2> surface,position;} taskbar;
 };
 struct DesktopCache {
@@ -1228,6 +1303,7 @@ public:
     std::map<float,TitleStyle> titleStyles;
     ComPtr<IWICImagingFactory> imageFactory;
     std::vector<DesktopCache> desktopCache;
+    OpeningLayouts openingLayouts;
     TaskbarOrder taskbarOrder;
     PrivateDwm api;
     std::vector<std::unique_ptr<View>> views;
@@ -1271,14 +1347,15 @@ public:
     };
     LARGE_INTEGER frequency{};
     double start=0,seconds=0,from=0,to=1,progress=0;
-    double captureStart=0,captureSeconds=0,captureFrom=0,captureTo=1,captureProgress=0;
+    double capturedAt=0,captureProgress=0;
     bool captureActive=false,clockBoosted=false;
     using BoostClock=HRESULT(WINAPI*)(BOOL);
     BoostClock boostClock=nullptr;bool clockChecked=false;
     LONGLONG animationStart=0;
-    struct AnimationEntry {double a,b,duration;ComPtr<IDCompositionAnimation> animation;};
-    std::vector<AnimationEntry> animations;
-    std::map<std::array<double,4>,size_t> animationIndex;
+    std::vector<ComPtr<IDCompositionAnimation>> animations;
+    std::map<std::array<double,8>,size_t> animationIndex;
+    struct MotionSegment{double begin,value,velocity,quadratic,cubic;};
+    std::map<std::array<double,8>,std::vector<MotionSegment>> motionCurves;
     double frameSeconds=1./60;
 
     double Now()const{LARGE_INTEGER t;QueryPerformanceCounter(&t);return double(t.QuadPart)/frequency.QuadPart;}
@@ -1287,7 +1364,10 @@ public:
         if(active==clockBoosted||!boostClock)return;
         if(SUCCEEDED(boostClock(active)))clockBoosted=active;
     }
-    void LoadSettings(){settings={g_winTab.load(),std::clamp(g_duration.load(),0,900),MemoryMode(std::clamp(g_memoryMode.load(),0,2)),g_foldTaskbar.load()};}
+    void LoadSettings(){
+        settings={g_winTab.load(),std::clamp(g_duration.load(),0,900),MemoryMode(std::clamp(g_memoryMode.load(),0,2)),g_foldTaskbar.load(),g_replaceBackground.load()};
+        if(!settings.BackgroundEnabled())desktopCache.clear();
+    }
     bool LowMemory()const{
         BOOL low=FALSE;if(lowMemoryEvent&&QueryMemoryResourceNotification(lowMemoryEvent,&low))return low!=FALSE;
         MEMORYSTATUSEX status{sizeof(status)};
@@ -1394,7 +1474,7 @@ public:
     }
     void ReleaseDevice(){
         BuildGuard guard(*this);
-        desktopCache.clear();animations.clear();animationIndex.clear();minimizedPlaceholder.Reset();imageFactory.Reset();titleStyles.clear();textFactory.Reset();
+        desktopCache.clear();openingLayouts.Clear();animations.clear();animationIndex.clear();motionCurves.clear();minimizedPlaceholder.Reset();imageFactory.Reset();titleStyles.clear();textFactory.Reset();
         surfaceFactory.Reset();d2dDevice.Reset();d2dFactory.Reset();
         if(device){HRESULT hr=device->Commit();if(SUCCEEDED(hr))device->WaitForCommitCompletion();}
         device.Reset();dxgi.Reset();d3d.Reset();
@@ -1518,10 +1598,11 @@ public:
     void Warmup(){
         if(phase!=Phase::Hidden||building||ShouldReleaseGraphics())return;BuildGuard guard(*this);
         if(!EnsureDevice())return;
-        EnumDisplayMonitors(nullptr,nullptr,WarmMonitor,reinterpret_cast<LPARAM>(this));
+        if(settings.BackgroundEnabled())EnumDisplayMonitors(nullptr,nullptr,WarmMonitor,reinterpret_cast<LPARAM>(this));
         device->Commit();idleTimer=true;Schedule(60);
     }
     bool CreateDesktop(View&v){
+        if(!settings.BackgroundEnabled())return true;
         if(!PrepareDesktop(v))return false;
         HRESULT hr=device->CreateVisual(&v.desktop);
         if(SUCCEEDED(hr))hr=v.desktop->SetContent(v.wallpaperSurface.Get());
@@ -1556,24 +1637,28 @@ public:
         RECT bounds{},visible{};if(!GetWindowRect(source,&bounds)||!IntersectRect(&visible,&bounds,&v.bounds))return true;
         // An already auto-hidden taskbar has only a thin reveal strip.
         if(visible.right-visible.left<=3*v.dpi||visible.bottom-visible.top<=3*v.dpi)return true;
-        SIZE pixels{};if(FAILED(api.querySize(source,FALSE,&pixels))||pixels.cx<=0||pixels.cy<=0)return false;
-        DWM_THUMBNAIL_PROPERTIES p{};p.dwFlags=DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY|0x04000000;
-        p.fVisible=TRUE;p.opacity=255;p.fSourceClientAreaOnly=FALSE;p.rcDestination={0,0,bounds.right-bounds.left,bounds.bottom-bounds.top};
-        HRESULT hr=api.createThumb(v.hwnd,source,2,&p,device.Get(),reinterpret_cast<void**>(bar.surface.GetAddressOf()),&bar.thumbnail);
-        if(SUCCEEDED(hr))hr=device->CreateVisual(&bar.position);
-        if(SUCCEEDED(hr))hr=bar.position->AddVisual(bar.surface.Get(),TRUE,nullptr);
-        if(SUCCEEDED(hr))hr=v.root->AddVisual(bar.position.Get(),TRUE,v.windows.Get());
-        if(FAILED(hr)){Log(L"Taskbar transition surface",hr);bar.position.Reset();bar.surface.Reset();return false;}
         bar.source=source;bar.shown={double(bounds.left-v.bounds.left),double(bounds.top-v.bounds.top),double(bounds.right-bounds.left),double(bounds.bottom-bounds.top)};bar.hidden=bar.shown;
         double width=v.bounds.right-v.bounds.left,height=v.bounds.bottom-v.bounds.top;
         if(settings.foldTaskbar){
             if(bar.shown.w>=bar.shown.h){bar.hidden.y=bar.shown.cy()<height*.5?-bar.shown.h:height;}
             else {bar.hidden.x=bar.shown.cx()<width*.5?-bar.shown.w:width;}
         }
-        bar.from=bar.to=bar.shown;
-        hr=device->CreateRectangleClip(&v.shadowClip);if(FAILED(hr))return false;
+        bar.motion=BoxMotion::Still(bar.shown);
+        HRESULT hr=device->CreateRectangleClip(&v.shadowClip);if(FAILED(hr))return false;
         v.shadowClip->SetLeft(0.f);v.shadowClip->SetTop(0.f);v.shadowClip->SetRight(float(width));v.shadowClip->SetBottom(float(height));
-        SetTaskbarShadowEdge(v,float(TaskbarShadowEdge(v,bar.shown)));return true;
+        SetTaskbarShadowEdge(v,float(TaskbarShadowEdge(v,bar.shown)));
+        // Without a replacement background the real taskbar is already
+        // visible. Keep only its shadow boundary; no duplicate shared source.
+        if(!settings.BackgroundEnabled())return true;
+        SIZE pixels{};if(FAILED(api.querySize(source,FALSE,&pixels))||pixels.cx<=0||pixels.cy<=0)return false;
+        DWM_THUMBNAIL_PROPERTIES p{};p.dwFlags=DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY|0x04000000;
+        p.fVisible=TRUE;p.opacity=255;p.fSourceClientAreaOnly=FALSE;p.rcDestination={0,0,bounds.right-bounds.left,bounds.bottom-bounds.top};
+        hr=api.createThumb(v.hwnd,source,2,&p,device.Get(),reinterpret_cast<void**>(bar.surface.GetAddressOf()),&bar.thumbnail);
+        if(SUCCEEDED(hr))hr=device->CreateVisual(&bar.position);
+        if(SUCCEEDED(hr))hr=bar.position->AddVisual(bar.surface.Get(),TRUE,nullptr);
+        if(SUCCEEDED(hr))hr=v.root->AddVisual(bar.position.Get(),TRUE,v.windows.Get());
+        if(FAILED(hr)){Log(L"Taskbar transition surface",hr);bar.position.Reset();bar.surface.Reset();return false;}
+        return true;
     }
     void InitializeAccent(){
         constexpr wchar_t name[]=L"Windows.UI.ViewManagement.UISettings";
@@ -1777,14 +1862,9 @@ public:
             if(previousLabel.Get()==i.label.Get())return false;
             // Join the current compositor timeline without relaying out or
             // restarting the scene when an application changes its title.
-            auto property=[&](double a,double b,double duration,auto setter){
-                if(phase==Phase::Settled||duration<=0||std::abs(a-b)<.00001){setter(float(b));return;}
-                auto animation=MakeAnimation(a,b,duration);if(!animation){setter(float(b));return;}
-                LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
-            };
-            PoseProperty(i,{0,0,.5,0},-i.target.w*.5,[&](auto value){i.label->SetOffsetX(value);},true);
-            PoseProperty(i,{0,0,0,1},-v->dpi,[&](auto value){i.label->SetOffsetY(value);},true);
-            property(i.labelFrom,i.labelTo,i.labelSeconds,[&](auto value){i.labelEffect->SetOpacity(value);});
+            BindMotion(i.motion.w.Scaled(.5,-i.target.w*.5),[&](auto value){i.label->SetOffsetX(value);},true);
+            BindMotion(i.motion.h.Scaled(1,-v->dpi),[&](auto value){i.label->SetOffsetY(value);},true);
+            BindMotion(i.labelOpacity,[&](auto value){i.labelEffect->SetOpacity(value);},true);
             if(i.borderFill)i.borderFill->SetContent(nullptr);i.borderSurface.Reset();
             if(i.borderAttached){if(!CreateOutline(*v,i)){End(false);return false;}SyncDecorations(*v,i);}
             return true;
@@ -2053,9 +2133,8 @@ public:
             auto&i=v.items.back();if(!CreateItem(v,i)){v.items.pop_back();continue;}
             ApplyTaskbarOrder(v);i.target=i.original;
             if(i.minimized)i.minimizedOrigin=TaskbarOrigin(v,i);
-            i.motionFrom=HiddenPose(i);i.radiusFrom=i.radiusTo=HiddenRadius(v,i);i.labelFrom=i.labelTo=0;i.labelSeconds=0;
-            // CaptureMotion reads motion endpoints for the newly attached item.
-            i.motionTo=i.motionFrom;i.target=i.motionFrom;added=true;
+            i.target=HiddenPose(i);i.motion=BoxMotion::Still(i.target);i.radius=Motion::Still(HiddenRadius(v,i)).Bounded(0,HUGE_VAL);
+            i.labelOpacity=Motion::Still(0).Bounded(0,1);added=true;
         }
         if(added){sceneNeedsLayout=sceneAddedWindows=true;if(!deferLayout)FinishSceneChanges();}
     }
@@ -2083,13 +2162,13 @@ public:
             changed|=p.count!=count||std::abs(p.original.w-i.original.w)>.01||std::abs(p.original.h-i.original.h)>.01;
             // Initial expansion can still contain overlapping source windows.
             // Only use a captured pose once its retained previews are separated.
-            auto a=i.motionFrom;a.h+=caption;
-            for(auto*j:retained){auto b=j->motionFrom;b.h+=caption;if(Overlap(a,b))return;}
+            auto a=CurrentBoxAt(i,capturedAt);a.h+=caption;
+            for(auto*j:retained){auto b=CurrentBoxAt(*j,capturedAt);b.h+=caption;if(Overlap(a,b))return;}
             retained.push_back(&i);
         }
-        if(changed)for(auto*i:retained)i->layoutAnchor=i->motionFrom;
+        if(changed)for(auto*i:retained)i->layoutAnchor=CurrentBoxAt(*i,capturedAt);
     }
-    static std::vector<Box> Arrange(View&v,bool liveReflow=true){
+    static std::vector<Box> Arrange(View&v,bool liveReflow=true,OpeningLayouts*opening=nullptr){
         double pad=28*v.dpi,gap=12*v.dpi,caption=26*v.dpi;
         Box area{pad,pad,std::max(1.,double(v.bounds.right-v.bounds.left)-2*pad),std::max(1.,double(v.bounds.bottom-v.bounds.top)-2*pad)};
         std::vector<int> normal,small;std::vector<Box> sources,anchors,result(v.items.size());
@@ -2119,7 +2198,9 @@ public:
         }
         std::vector<LayoutSlot> previous,next;
         for(int id:normal){sources.push_back(v.items[id].original);anchors.push_back(v.items[id].anchorMinimized?Box{}:v.items[id].layoutAnchor);previous.push_back(v.items[id].anchorSlot);}
-        auto layout=StableLayout(sources,anchors,area,22*v.dpi,caption,previous,&next,liveReflow);if(layout.size()!=normal.size())return {};
+        auto layout=!liveReflow&&opening?opening->Solve(sources,area,22*v.dpi,caption,&next):
+            StableLayout(sources,anchors,area,22*v.dpi,caption,previous,&next,liveReflow);
+        if(layout.size()!=normal.size())return {};
         for(size_t n=0;n<normal.size();++n){result[normal[n]]=layout[n];v.items[normal[n]].layoutSlot=next[n];}
         return result;
     }
@@ -2159,7 +2240,7 @@ public:
         if(!IsWindow(i.source)||IsIconic(i.source))return false;
         if(IsZoomed(i.source)){
             if(i.shadow.root)i.position->RemoveVisual(i.shadow.root.Get());
-            i.shadow={};i.shadowFrom=i.shadowTo=0;return false;
+            i.shadow={};i.shadowOpacity=Motion::Still(0).Bounded(0,1);return false;
         }
         RECT outer{},frame{},sample{};
         if(!GetWindowRect(i.source,&outer)||!Bounds(i.source,frame))return false;
@@ -2202,7 +2283,7 @@ public:
         // directly instead of blending a window-sized intermediate layer
         // whose center is entirely transparent.
         if(SUCCEEDED(hr))hr=next.root->SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY);
-        if(SUCCEEDED(hr))hr=next.opacity->SetOpacity(float(i.shadowFrom));
+        if(SUCCEEDED(hr))hr=next.opacity->SetOpacity(float(CurrentShadowOpacity(i,Now())));
         for(const RECT&r:strips){
             if(FAILED(hr))break;
             DWM_THUMBNAIL_PROPERTIES p{};
@@ -2229,7 +2310,7 @@ public:
         i.shadow.attached=true;return true;
     }
     void DetachHiddenShadows(){
-        for(auto&v:views)for(auto&i:v->items)if(i.shadow.attached&&i.shadowTo==0){
+        for(auto&v:views)for(auto&i:v->items)if(i.shadow.attached&&i.shadowOpacity.to==0){
             i.position->RemoveVisual(i.shadow.root.Get());i.shadow.attached=false;
         }
     }
@@ -2243,14 +2324,18 @@ public:
     }
     bool CreateView(View&v){
         RECT r=v.bounds;
-        // The scene already has an opaque wallpaper. Give DWM an opaque
-        // window backing as well, so it can occlude the desktop below it.
-        v.hwnd=CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,kOverlay,L"Window Scatter",WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,g_instance,&v);
+        // A wallpaper scene can occlude the desktop. Native-background mode
+        // has no redirection bitmap: only previews cover the original desktop.
+        DWORD ex=WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
+        if(!settings.BackgroundEnabled())ex|=WS_EX_NOREDIRECTIONBITMAP;
+        v.hwnd=CreateWindowEx(ex,kOverlay,L"Window Scatter",WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,g_instance,&v);
         if(!v.hwnd)return false;
-        HDC backing=GetDC(v.hwnd);if(!backing)return false;
-        RECT client{};GetClientRect(v.hwnd,&client);
-        int painted=FillRect(backing,&client,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        ReleaseDC(v.hwnd,backing);if(!painted)return false;
+        if(settings.BackgroundEnabled()){
+            HDC backing=GetDC(v.hwnd);if(!backing)return false;
+            RECT client{};GetClientRect(v.hwnd,&client);
+            int painted=FillRect(backing,&client,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            ReleaseDC(v.hwnd,backing);if(!painted)return false;
+        }
         // This is a shell overview, not a full-screen application. Opt out
         // before showing it so automatic full-screen detection does not
         // enable Do Not Disturb and change the live taskbar during exit.
@@ -2339,16 +2424,27 @@ public:
         if(phase!=Phase::Hidden||building)return false;
         CancelWaitableTimer(timer);idleTimer=false;
         previous=GetForegroundWindow();chosen=nullptr;progress=0;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);ULONG openingRequest=taskbarOrder.Refresh();
+        const ULONGLONG taskbarDeadline=GetTickCount64()+150;
         memoryPressure=settings.memoryMode==MemoryMode::Automatic&&LowMemory();
         if(!EnsureDevice()){building=false;return false;}
         if(!desktops)CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&desktops));
         EnumDisplayMonitors(nullptr,nullptr,AddMonitor,reinterpret_cast<LPARAM>(this));
         EnumWindows(AddWindow,reinterpret_cast<LPARAM>(this));
         for(auto&v:views)if(!v->items.empty()&&!CreateView(*v)){building=false;End(false);return false;}
-        auto openingOrder=taskbarOrder.Fresh(150,openingRequest);
-        size_t count=0;
+        // Shared sources and icons do not depend on taskbar order. Prepare
+        // them while UI Automation works, then wait only if this scene uses
+        // minimized-window origins. Ordinary windows never need that wait.
+        bool needsTaskbarOrder=false;
         for(auto&v:views)if(v->hwnd){
             std::erase_if(v->items,[&](Item&i){return !CreateItem(*v,i);});
+            for(auto&i:v->items){PrepareIcon(*v,i);needsTaskbarOrder|=i.minimized;}
+        }
+        // The deadline covers the whole request, including overlapped work.
+        // Do not add another 150 ms after graphics/source preparation.
+        const ULONGLONG now=GetTickCount64();
+        auto openingOrder=taskbarOrder.Fresh(needsTaskbarOrder&&now<taskbarDeadline?DWORD(taskbarDeadline-now):0,openingRequest);
+        size_t count=0;
+        for(auto&v:views)if(v->hwnd){
             std::stable_sort(v->items.begin(),v->items.end(),[](const Item&a,const Item&b){
                 if(a.original.x!=b.original.x)return a.original.x<b.original.x;
                 if(a.original.y!=b.original.y)return a.original.y<b.original.y;
@@ -2356,7 +2452,7 @@ public:
                 if(a.original.h!=b.original.h)return a.original.h>b.original.h;
                 return reinterpret_cast<ULONG_PTR>(a.source)<reinterpret_cast<ULONG_PTR>(b.source);
             });
-            AssignTaskbarOrder(*v,openingOrder);auto layout=Arrange(*v,false);
+            AssignTaskbarOrder(*v,openingOrder);auto layout=Arrange(*v,false,&openingLayouts);
             if(layout.size()!=v->items.size()){building=false;End(false);return false;}
             for(size_t j=0;j<layout.size();++j){v->items[j].target=layout[j];if(!CreateTitle(*v,v->items[j])){building=false;End(false);return false;}}
             count+=v->items.size();
@@ -2383,48 +2479,42 @@ public:
         geometryHook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE,nullptr,WindowStateEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
         building=false;Animate(1,true);return true;
     }
-    template<class Setter> void Property(double a,double b,Setter setter,double duration=-1,double delay=0){
-        if(duration<0)duration=seconds;
-        if(duration<=0||std::abs(b-a)<.00001){setter(float(b));return;}
-        std::array<double,4> key{a,b,duration,delay};
-        if(auto found=animationIndex.find(key);found!=animationIndex.end()){setter(animations[found->second].animation.Get());return;}
-        auto animation=MakeAnimation(a,b,duration,delay);if(!animation){setter(float(b));return;}
-        setter(animation.Get());animationIndex.emplace(key,animations.size());animations.push_back({a,b,duration,std::move(animation)});
-    }
-    ComPtr<IDCompositionAnimation> MakeAnimation(double a,double b,double duration,double delay=0){
+    ComPtr<IDCompositionAnimation> MakeAnimation(const Motion&motion){
+        if(!motion.Moving())return {};
         ComPtr<IDCompositionAnimation> animation;if(FAILED(device->CreateAnimation(&animation)))return {};
-        // Twelve Hermite cubics approximate critically damped motion. All share
-        // an absolute QPC start so position, scale and rectangular bounds stay in sync.
-        constexpr int parts=12;double dt=duration/parts,delta=b-a;
-        if(delay>0)animation->AddCubic(0,float(a),0,0,0);
-        for(int j=0;j<parts;++j){
-            double u=double(j)/parts,v=double(j+1)/parts;
-            double f0=a+delta*Curve(u),f1=a+delta*Curve(v);
-            double m0=delta*CurveDerivative(u)/duration,m1=delta*CurveDerivative(v)/duration;
-            double c2=(3*(f1-f0)/dt-2*m0-m1)/dt,c3=(2*(f0-f1)/dt+m0+m1)/(dt*dt);
-            animation->AddCubic(delay+j*dt,float(f0),float(m0),float(c2),float(c3));
+        // Translated/scaled tracks share one normalized curve, including all
+        // dependent decorations. Only their final compositor coefficients differ.
+        double scale=motion.to-motion.from;if(scale==0)scale=motion.velocity*motion.duration;
+        Motion normalized=motion.Scaled(1/scale,-motion.from/scale);normalized.from=0;normalized.to=(motion.to-motion.from)/scale;
+        if(motion.velocity==0){normalized.lower=-HUGE_VAL;normalized.upper=HUGE_VAL;}
+        auto [cached,inserted]=motionCurves.try_emplace(normalized.Key());auto&segments=cached->second;
+        if(inserted){
+            constexpr int parts=12;double dt=normalized.duration/parts;
+            auto segment=[&](auto&&self,double begin,double end,int depth)->void{
+                double span=end-begin;auto a=normalized.Sample(begin),b=normalized.Sample(end);
+                double c2=(3*(b.value-a.value)/span-2*a.velocity-b.velocity)/span;
+                double c3=(2*(a.value-b.value)/span+a.velocity+b.velocity)/(span*span);
+                // Sharp inherited motion near a boundary needs finer sampling than
+                // the resting trajectory. Refine by error, independent of scene type.
+                double error=0;for(double fraction:{.25,.5,.75}){double t=span*fraction;
+                    error=std::max(error,std::abs(a.value+t*(a.velocity+t*(c2+t*c3))-normalized.Sample(begin+t).value));}
+                if(depth<12&&error>1e-5){double mid=(begin+end)*.5;self(self,begin,mid,depth+1);self(self,mid,end,depth+1);return;}
+                segments.push_back({begin,a.value,a.velocity,c2,c3});
+            };
+            for(int n=0;n<parts;++n)segment(segment,normalized.delay+n*dt,normalized.delay+(n+1)*dt,0);
         }
-        animation->End(delay+duration,float(b));return animation;
+        if(motion.delay>0)animation->AddCubic(0,float(motion.from),0,0,0);
+        for(const auto&segment:segments)animation->AddCubic(segment.begin,float(motion.from+scale*segment.value),
+            float(scale*segment.velocity),float(scale*segment.quadratic),float(scale*segment.cubic));
+        animation->End(motion.EndTime(),float(motion.to));return animation;
     }
-    template<class Setter> void PoseProperty(Item&i,Box weights,double offset,Setter setter,bool join=false){
-        auto project=[&](Box b){return b.x*weights.x+b.y*weights.y+b.w*weights.w+b.h*weights.h;};
-        double a=project(i.motionFrom)+offset,b=project(i.motionTo)+offset;
-        if(!i.flight.active&&!join){Property(a,b,setter);return;}
-        if(seconds<=0||phase==Phase::Settled){setter(float(b));return;}
-        ComPtr<IDCompositionAnimation> animation;
-        if(!i.flight.active)animation=MakeAnimation(a,b,seconds);
-        else if(SUCCEEDED(device->CreateAnimation(&animation))){
-            constexpr int parts=32;double dt=seconds/parts;
-            for(int n=0;n<parts;++n){double u=double(n)/parts,v=double(n+1)/parts;
-                double f0=project(FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds))+offset,f1=project(FlightSample(i.motionFrom,i.motionTo,i.flight,v,seconds))+offset;
-                double m0=project(FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds,true)),m1=project(FlightSample(i.motionFrom,i.motionTo,i.flight,v,seconds,true));
-                double c2=(3*(f1-f0)/dt-2*m0-m1)/dt,c3=(2*(f0-f1)/dt+m0+m1)/(dt*dt);
-                animation->AddCubic(n*dt,float(f0),float(m0),float(c2),float(c3));
-            }animation->End(seconds,float(b));
-        }
-        if(!animation){setter(float(b));return;}
+    template<class Setter> void BindMotion(const Motion&motion,Setter setter,bool join=false){
+        if(!motion.Moving()||phase==Phase::Settled){setter(float(motion.to));return;}
+        auto key=motion.Key();
+        if(!join)if(auto found=animationIndex.find(key);found!=animationIndex.end()){setter(animations[found->second].Get());return;}
+        auto animation=MakeAnimation(motion);if(!animation){setter(float(motion.to));return;}
         if(join){LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);}
-        else animations.push_back({a,b,seconds,animation});
+        else{animationIndex.emplace(key,animations.size());animations.push_back(animation);}
         setter(animation.Get());
     }
     void SetOutlinePose(View&v,Item&i,Box b,float radius,float opacity){
@@ -2438,25 +2528,17 @@ public:
         }
     }
     void AnimateOutline(View&v,Item&i,bool join=false){
-        auto property=[&](double a,double b,double duration,double delay,auto setter){
-            if(!join){Property(a,b,setter,duration,delay);return;}
-            if(duration<=0||std::abs(b-a)<.00001){setter(float(b));return;}
-            auto animation=MakeAnimation(a,b,duration,delay);if(!animation){setter(float(b));return;}
-            LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
-        };
-        // Fading both masks leaves t*(1-t) coverage inside the caption.
-        // Subtract (1-t) times its green coverage before clamping to alpha,
-        // so a partially transparent title still has a hollow outline.
+        // Correct the union mask's alpha with exactly the label's opacity track.
         if(i.outlineColor){auto color=OutlineColor(i.borderColor);float channels[]={color.r,color.g,color.b,color.a};
-            for(int channel=0;channel<4;++channel)property((i.labelFrom-1)*channels[channel],(i.labelTo-1)*channels[channel],i.labelSeconds,0,
-                [&](auto value){i.outlineColor->SetMatrixElement(1,channel,value);});}
+            for(int channel=0;channel<4;++channel)BindMotion(i.labelOpacity.Scaled(channels[channel],-channels[channel]),
+                [&](auto value){i.outlineColor->SetMatrixElement(1,channel,value);},join);}
         for(int n=0;n<2;++n){auto&layer=i.outline[n];if(!layer.body)continue;float pad=n?i.gap:i.Outset();
-            PoseProperty(i,{0,0,1,0},2*pad,[&](auto value){layer.scale->SetScaleX(value);layer.clip->SetRight(value);},join);
-            PoseProperty(i,{0,0,0,1},2*pad,[&](auto value){layer.scale->SetScaleY(value);layer.clip->SetBottom(value);},join);
-            property(i.radiusFrom+pad,i.radiusTo+pad,i.radiusSeconds,i.radiusDelay,[&](auto value){SetClipCorners(layer.clip.Get(),value);});
-            PoseProperty(i,{0,0,.5,0},-i.target.w*.5-i.Outset(),[&](auto value){layer.title->SetOffsetX(value);},join);
-            PoseProperty(i,{0,0,0,1},-v.dpi-i.Outset(),[&](auto value){layer.title->SetOffsetY(value);},join);
-            property(i.labelFrom,i.labelTo,i.labelSeconds,0,[&](auto value){layer.titleOpacity->SetOpacity(value);});
+            BindMotion(i.motion.w.Scaled(1,2*pad),[&](auto value){layer.scale->SetScaleX(value);layer.clip->SetRight(value);},join);
+            BindMotion(i.motion.h.Scaled(1,2*pad),[&](auto value){layer.scale->SetScaleY(value);layer.clip->SetBottom(value);},join);
+            BindMotion(i.radius.Scaled(1,pad),[&](auto value){SetClipCorners(layer.clip.Get(),value);},join);
+            BindMotion(i.motion.w.Scaled(.5,-i.target.w*.5-i.Outset()),[&](auto value){layer.title->SetOffsetX(value);},join);
+            BindMotion(i.motion.h.Scaled(1,-v.dpi-i.Outset()),[&](auto value){layer.title->SetOffsetY(value);},join);
+            BindMotion(i.labelOpacity,[&](auto value){layer.titleOpacity->SetOpacity(value);},join);
         }
     }
     void SyncDecorations(View&v,Item&i){
@@ -2465,102 +2547,52 @@ public:
         if(phase==Phase::Settled){SetOutlinePose(v,i,i.target,OverviewRadius(v,i.target),1.f);
             i.buttons->SetOffsetX(float(i.target.w)-ButtonsWidth(v,i)-CloseInset(v));return;}
         AnimateOutline(v,i,true);
-        PoseProperty(i,{0,0,1,0},-ButtonsWidth(v,i)-CloseInset(v),[&](auto value){i.buttons->SetOffsetX(value);},true);
+        BindMotion(i.motion.w.Scaled(1,-ButtonsWidth(v,i)-CloseInset(v)),[&](auto value){i.buttons->SetOffsetX(value);},true);
     }
-    Box CurrentTaskbarBox(const View&v,double now)const{
-        const auto&bar=v.taskbar;if(phase==Phase::Hidden)return bar.shown;if(phase==Phase::Settled)return bar.hidden;
-        return Mix(bar.from,bar.to,Curve(seconds<=bar.delay?1:(now-start-bar.delay)/(seconds-bar.delay)));
-    }
+    Box CurrentTaskbarBox(const View&v,double now)const{return v.taskbar.motion.Value(now-start);}
     Box CurrentTaskbarBox(const View&v)const{return CurrentTaskbarBox(v,Now());}
     void StaticPose(double p){
-        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;bar.from=bar.to=Mix(bar.shown,bar.hidden,p);bar.delay=0;
-            bar.position->SetOffsetX(float(bar.to.x));bar.position->SetOffsetY(float(bar.to.y));SetTaskbarShadowEdge(*v,float(TaskbarShadowEdge(*v,bar.to)));}
+        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;Box b=Mix(bar.shown,bar.hidden,p);bar.motion=BoxMotion::Still(b);
+            bar.position->SetOffsetX(float(b.x));bar.position->SetOffsetY(float(b.y));SetTaskbarShadowEdge(*v,float(TaskbarShadowEdge(*v,b)));}
         for(auto&v:views)for(auto&i:v->items){
-            Box b=Mix(ExitPose(i),i.target,p);i.position->SetOffsetX(float(b.x));i.position->SetOffsetY(float(b.y));
-            i.flight={};
+            Box b=Mix(ExitPose(i),i.target,p);i.motion=BoxMotion::Still(b);
+            i.position->SetOffsetX(float(b.x));i.position->SetOffsetY(float(b.y));
             i.scale->SetScaleX(float(b.w/i.pixels.cx));i.scale->SetScaleY(float(b.h/i.pixels.cy));
             i.clip->SetRight(float(b.w));i.clip->SetBottom(float(b.h));
             if(i.buttons)i.buttons->SetOffsetX(float(b.w)-ButtonsWidth(*v,i)-CloseInset(*v));
             if(i.label){i.label->SetOffsetX(float((b.w-i.target.w)*.5));i.label->SetOffsetY(float(b.h-v->dpi));i.labelEffect->SetOpacity(float(p));}
-            i.labelFrom=i.labelTo=p;i.labelSeconds=0;
+            i.labelOpacity=Motion::Still(p).Bounded(0,1);
             float radius=float(ExitRadius(*v,i)+(OverviewRadius(*v,i.target)-ExitRadius(*v,i))*p);
-            SetCorners(i,radius);SetOutlinePose(*v,i,b,radius,float(p));i.radiusFrom=i.radiusTo=radius;i.radiusDelay=i.radiusSeconds=0;i.motionFrom=i.motionTo=b;
-            i.shadowFrom=i.shadowTo=phase==Phase::Closing&&p==0&&(!i.minimized||i.source==chosen)?1:0;
-            i.shadowDelay=i.shadowSeconds=0;
-            if(i.shadow.root){i.shadow.opacity->SetOpacity(float(i.shadowTo));
+            SetCorners(i,radius);SetOutlinePose(*v,i,b,radius,float(p));i.radius=Motion::Still(radius).Bounded(0,HUGE_VAL);
+            i.shadowOpacity=Motion::Still(phase==Phase::Closing&&p==0&&(!i.minimized||i.source==chosen)?1:0).Bounded(0,1);
+            if(i.shadow.root){i.shadow.opacity->SetOpacity(float(i.shadowOpacity.to));
                 i.shadow.scale->SetScaleX(float(b.w/i.shadow.pixels.cx));i.shadow.scale->SetScaleY(float(b.h/i.shadow.pixels.cy));}
         }
     }
-    double MotionFraction(double now)const{return Curve(seconds<=0?1:(now-start)/seconds);}
-    double MotionFraction()const{return MotionFraction(Now());}
-    double CurrentLabelOpacity(const Item&i,double now)const{
-        return i.labelFrom+(i.labelTo-i.labelFrom)*Curve(i.labelSeconds<=0?1:(now-start)/i.labelSeconds);
-    }
-    double CurrentLabelOpacity(const Item&i)const{return CurrentLabelOpacity(i,Now());}
-    double CurrentShadowOpacity(const Item&i,double now)const{
-        return i.shadowFrom+(i.shadowTo-i.shadowFrom)*Curve(i.shadowSeconds<=0?1:(now-start-i.shadowDelay)/i.shadowSeconds);
-    }
-    double CurrentShadowOpacity(const Item&i)const{return CurrentShadowOpacity(i,Now());}
-    float CurrentRadius(const Item&i,double now)const{
-        return float(i.radiusFrom+(i.radiusTo-i.radiusFrom)*Curve(i.radiusSeconds<=0?1:(now-start-i.radiusDelay)/i.radiusSeconds));
-    }
+    double CurrentLabelOpacity(const Item&i,double now)const{return i.labelOpacity.Sample(now-start).value;}
+    double CurrentShadowOpacity(const Item&i,double now)const{return i.shadowOpacity.Sample(now-start).value;}
+    float CurrentRadius(const Item&i,double now)const{return float(i.radius.Sample(now-start).value);}
     void AnimateShadow(Item&i,bool join=false){
         if(!i.shadow.root)return;
-        auto property=[&](double a,double b,double duration,double delay,auto setter){
-            if(!join){Property(a,b,setter,duration,delay);return;}
-            if(duration<=0||std::abs(b-a)<.00001){setter(float(b));return;}
-            auto animation=MakeAnimation(a,b,duration,delay);if(!animation){setter(float(b));return;}
-            LARGE_INTEGER begin{};begin.QuadPart=animationStart;animation->SetAbsoluteBeginTime(begin);setter(animation.Get());
-        };
-        PoseProperty(i,{0,0,1./i.shadow.pixels.cx,0},0,[&](auto value){i.shadow.scale->SetScaleX(value);},join);
-        PoseProperty(i,{0,0,0,1./i.shadow.pixels.cy},0,[&](auto value){i.shadow.scale->SetScaleY(value);},join);
-        property(i.shadowFrom,i.shadowTo,i.shadowSeconds,i.shadowDelay,[&](auto value){i.shadow.opacity->SetOpacity(value);});
+        BindMotion(i.motion.w.Scaled(1./i.shadow.pixels.cx),[&](auto value){i.shadow.scale->SetScaleX(value);},join);
+        BindMotion(i.motion.h.Scaled(1./i.shadow.pixels.cy),[&](auto value){i.shadow.scale->SetScaleY(value);},join);
+        BindMotion(i.shadowOpacity,[&](auto value){i.shadow.opacity->SetOpacity(value);},join);
     }
-    Box CurrentBox(const Item&i,double fraction,double u=-1)const{
-        if(phase==Phase::Hidden)return HiddenPose(i);if(phase==Phase::Settled)return i.target;
-        if(i.flight.active){if(u<0){double lo=0,hi=1;for(int n=0;n<40;++n){double mid=(lo+hi)*.5;if(Curve(mid)<fraction)lo=mid;else hi=mid;}u=(lo+hi)*.5;}return FlightSample(i.motionFrom,i.motionTo,i.flight,u,seconds);}
-        return Mix(i.motionFrom,i.motionTo,fraction);
-    }
-    Box CurrentBox(const Item&i)const{double u=seconds<=0?1:(Now()-start)/seconds;return CurrentBox(i,Curve(u),u);}
+    Box CurrentBoxAt(const Item&i,double now)const{return i.motion.Value(now-start);}
+    Box CurrentBox(const Item&i)const{return CurrentBoxAt(i,Now());}
     void CaptureMotion(){
-        const double now=Now(),t=MotionFraction(now);
-        captureActive=phase==Phase::Opening||phase==Phase::Closing;
-        captureStart=start;captureSeconds=seconds;captureFrom=from;captureTo=to;captureProgress=progress;
-        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;
-            bar.capturedFrom=bar.from;bar.capturedTo=bar.to;bar.capturedDelay=bar.delay;bar.from=CurrentTaskbarBox(*v,now);}
-        for(auto&v:views)for(auto&i:v->items){
-            i.captured={i.motionFrom,i.motionTo,i.radiusFrom,i.radiusTo,i.radiusDelay,i.radiusSeconds,i.labelFrom,i.labelTo,i.labelSeconds,i.shadowFrom,i.shadowTo,i.shadowDelay,i.shadowSeconds,captureActive};
-            i.capturedFlight=i.flight;
-            Box pose=CurrentBox(i,t,seconds<=0?1:(now-start)/seconds);
-            i.flight.velocity=captureActive?FlightSample(i.motionFrom,i.motionTo,i.flight,seconds<=0?1:(now-start)/seconds,seconds,true):Box{};
-            i.radiusFrom=phase==Phase::Hidden?HiddenRadius(*v,i):phase==Phase::Settled?OverviewRadius(*v,i.target):CurrentRadius(i,now);
-            i.motionFrom=pose;i.labelFrom=CurrentLabelOpacity(i,now);i.shadowFrom=CurrentShadowOpacity(i,now);
-        }
+        capturedAt=Now();captureProgress=progress;captureActive=phase==Phase::Opening||phase==Phase::Closing;
+        // Keep the outgoing tracks immutable during preparation. All channels
+        // are sampled together at the compositor handoff, not copied field by field.
     }
-    void RefreshCapturedMotion(double now){
-        if(!std::exchange(captureActive,false))return;
-        const double elapsed=now-captureStart,t=Curve(captureSeconds<=0?1:elapsed/captureSeconds);
-        // The old compositor animation keeps playing while layout, captions
-        // and native shadow samples are prepared. Re-sample that original
-        // timeline once, immediately before constructing its replacement.
-        if(progress==captureProgress)progress=captureFrom+(captureTo-captureFrom)*t;
-        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;bar.from=Mix(bar.capturedFrom,bar.capturedTo,Curve(captureSeconds<=bar.capturedDelay?1:(elapsed-bar.capturedDelay)/(captureSeconds-bar.capturedDelay)));}
-        for(auto&v:views)for(auto&i:v->items)if(std::exchange(i.captured.active,false)){const auto&c=i.captured;
-            double u=captureSeconds<=0?1:elapsed/captureSeconds;
-            i.motionFrom=FlightSample(c.from,c.to,i.capturedFlight,u,captureSeconds);
-            i.flight.velocity=FlightSample(c.from,c.to,i.capturedFlight,u,captureSeconds,true);
-            i.radiusFrom=float(c.radiusFrom+(c.radiusTo-c.radiusFrom)*Curve(c.radiusSeconds<=0?1:(elapsed-c.radiusDelay)/c.radiusSeconds));
-            i.labelFrom=c.labelFrom+(c.labelTo-c.labelFrom)*Curve(c.labelSeconds<=0?1:elapsed/c.labelSeconds);
-            i.shadowFrom=c.shadowFrom+(c.shadowTo-c.shadowFrom)*Curve(c.shadowSeconds<=0?1:(elapsed-c.shadowDelay)/c.shadowSeconds);
-        }
-    }
-    double CurrentProgress(){
+    double CurrentProgress(double now)const{
         if(phase==Phase::Settled)return 1;
         if(phase==Phase::Hidden)return 0;
-        return from+(to-from)*Curve(seconds<=0?1:(Now()-start)/seconds);
+        return from+(to-from)*Curve(seconds<=0?1:(now-start)/seconds);
     }
+    double CurrentProgress()const{return CurrentProgress(Now());}
     void Animate(double destination,bool captured=false,bool reflow=false){
-        if(!captured)CaptureMotion();animations.clear();animationIndex.clear();
+        if(!captured)CaptureMotion();animations.clear();animationIndex.clear();motionCurves.clear();
         if(destination==0)for(auto&v:views)for(auto&i:v->items)if(!i.minimized||i.source==chosen)EnsureExitShadow(*v,i);
         const bool continuing=captureActive;
         LARGE_INTEGER qpc;QueryPerformanceCounter(&qpc);animationStart=qpc.QuadPart;
@@ -2571,46 +2603,47 @@ public:
             if(continuing&&stats.nextEstimatedFrameTime.QuadPart>=qpc.QuadPart&&stats.nextEstimatedFrameTime.QuadPart-qpc.QuadPart<frequency.QuadPart/10)
                 animationStart=stats.nextEstimatedFrameTime.QuadPart;
         }
-        const double sampledAt=double(animationStart)/frequency.QuadPart;RefreshCapturedMotion(sampledAt);
+        const double sampledAt=double(animationStart)/frequency.QuadPart,elapsed=sampledAt-start;
+        if(continuing&&progress==captureProgress)progress=CurrentProgress(sampledAt);
+        capturedAt=sampledAt;captureActive=false;
         from=progress;to=destination;
         BOOL enabled=TRUE;SystemParametersInfo(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);
-        seconds=(enabled?settings.duration:0)/1000.0*(reflow?1.:std::abs(to-from));
+        seconds=MotionStyle::Duration(enabled?settings.duration:0,std::abs(to-from),reflow);
         AnimationClock(seconds>0);
         phase=to==1?Phase::Opening:Phase::Closing;
-        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;bar.to=destination==1?bar.hidden:bar.shown;
-            bool atButton=std::abs(bar.from.x-bar.shown.x)+std::abs(bar.from.y-bar.shown.y)<.1;
-            bar.delay=destination==1&&atButton&&!reflow?seconds*.12:0;
-            auto property=[&](double a,double b,auto setter){Property(a,b,setter,seconds-bar.delay,bar.delay);};
-            property(bar.from.x,bar.to.x,[&](auto value){bar.position->SetOffsetX(value);});
-            property(bar.from.y,bar.to.y,[&](auto value){bar.position->SetOffsetY(value);});
-            property(TaskbarShadowEdge(*v,bar.from),TaskbarShadowEdge(*v,bar.to),[&](auto value){SetTaskbarShadowEdge(*v,value);});
+        for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;Box current=bar.motion.Value(elapsed);
+            bool atButton=std::abs(current.x-bar.shown.x)+std::abs(current.y-bar.shown.y)<.1;
+            double delay=MotionStyle::TaskbarDelay(seconds,destination==1&&atButton&&!reflow);
+            bar.motion=bar.motion.Retarget(destination==1?bar.hidden:bar.shown,seconds,elapsed,MotionPath::Direct,delay);
+            BindMotion(bar.motion.x,[&](auto value){bar.position->SetOffsetX(value);});
+            BindMotion(bar.motion.y,[&](auto value){bar.position->SetOffsetY(value);});
+            int edge=TaskbarEdge(*v);auto boundary=(edge<2?bar.motion.y:bar.motion.x).Scaled(1,edge==0?bar.shown.h:edge==2?bar.shown.w:0);
+            BindMotion(boundary,[&](auto value){SetTaskbarShadowEdge(*v,value);});
         }
         for(auto&v:views)for(auto&i:v->items){
-            Box a=i.motionFrom,b=destination==1?i.target:ExitPose(i);i.motionTo=b;
-            bool curved=i.minimized&&i.source!=chosen&&!reflow;
-            i.flight.active=curved||i.flight.active;
-            i.flight.bend=curved?(destination==1?1:-1):0;
-            i.radiusTo=destination==1?OverviewRadius(*v,i.target):ExitRadius(*v,i);
-            i.labelTo=destination;i.labelSeconds=(seconds+std::min(.12,seconds*.28))*.5;
-            i.shadowTo=destination==0&&(!i.minimized||i.source==chosen)?1:0;
-            i.shadowDelay=i.shadowTo>i.shadowFrom&&i.shadowFrom<.001?seconds*.65:0;
-            i.shadowSeconds=seconds-i.shadowDelay;
-            i.radiusDelay=destination==0&&i.shadow.root?i.shadowDelay:0;
-            i.radiusSeconds=seconds-i.radiusDelay;
+            MotionPath path=MotionStyle::Path(i.minimized&&i.source!=chosen&&!reflow,destination==1);
+            double shadow=destination==0&&(!i.minimized||i.source==chosen)?1:0;
+            auto currentShadow=i.shadowOpacity.Sample(elapsed);
+            double shadowDelay=MotionStyle::ShadowDelay(seconds,shadow>currentShadow.value&&currentShadow.value<.001);
+            i.motion=i.motion.Retarget(destination==1?i.target:ExitPose(i),seconds,elapsed,path);
+            i.labelOpacity=i.labelOpacity.Retarget(destination,MotionStyle::Caption(seconds),elapsed);
+            i.shadowOpacity=i.shadowOpacity.Retarget(shadow,seconds,elapsed,MotionPath::Direct,shadowDelay);
+            i.radius=i.radius.Retarget(destination==1?OverviewRadius(*v,i.target):ExitRadius(*v,i),seconds,elapsed,
+                MotionPath::Direct,destination==0&&i.shadow.root?i.shadowOpacity.delay:0);
             AnimateShadow(i);
-            PoseProperty(i,{1,0,0,0},0,[&](auto value){i.position->SetOffsetX(value);});
-            PoseProperty(i,{0,1,0,0},0,[&](auto value){i.position->SetOffsetY(value);});
-            PoseProperty(i,{0,0,1./i.pixels.cx,0},0,[&](auto value){i.scale->SetScaleX(value);});
-            PoseProperty(i,{0,0,0,1./i.pixels.cy},0,[&](auto value){i.scale->SetScaleY(value);});
-            PoseProperty(i,{0,0,1,0},0,[&](auto value){i.clip->SetRight(value);});
-            PoseProperty(i,{0,0,0,1},0,[&](auto value){i.clip->SetBottom(value);});
-            Property(i.radiusFrom,i.radiusTo,[&](auto value){SetCorners(i,value);},i.radiusSeconds,i.radiusDelay);
+            BindMotion(i.motion.x,[&](auto value){i.position->SetOffsetX(value);});
+            BindMotion(i.motion.y,[&](auto value){i.position->SetOffsetY(value);});
+            BindMotion(i.motion.w.Scaled(1./i.pixels.cx),[&](auto value){i.scale->SetScaleX(value);});
+            BindMotion(i.motion.h.Scaled(1./i.pixels.cy),[&](auto value){i.scale->SetScaleY(value);});
+            BindMotion(i.motion.w,[&](auto value){i.clip->SetRight(value);});
+            BindMotion(i.motion.h,[&](auto value){i.clip->SetBottom(value);});
+            BindMotion(i.radius,[&](auto value){SetCorners(i,value);});
             if(i.borderAttached)AnimateOutline(*v,i);
-            if(i.buttonsAttached)PoseProperty(i,{0,0,1,0},-ButtonsWidth(*v,i)-CloseInset(*v),[&](auto value){i.buttons->SetOffsetX(value);});
+            if(i.buttonsAttached)BindMotion(i.motion.w.Scaled(1,-ButtonsWidth(*v,i)-CloseInset(*v)),[&](auto value){i.buttons->SetOffsetX(value);});
             if(i.label){
-                PoseProperty(i,{0,0,.5,0},-i.target.w*.5,[&](auto value){i.label->SetOffsetX(value);});
-                PoseProperty(i,{0,0,0,1},-v->dpi,[&](auto value){i.label->SetOffsetY(value);});
-                Property(i.labelFrom,i.labelTo,[&](auto value){i.labelEffect->SetOpacity(value);},i.labelSeconds);
+                BindMotion(i.motion.w.Scaled(.5,-i.target.w*.5),[&](auto value){i.label->SetOffsetX(value);});
+                BindMotion(i.motion.h.Scaled(1,-v->dpi),[&](auto value){i.label->SetOffsetY(value);});
+                BindMotion(i.labelOpacity,[&](auto value){i.labelEffect->SetOpacity(value);});
             }
         }
         // Position and absolute start refer to the same instant, after the
@@ -2623,9 +2656,9 @@ public:
                 animationStart=stats.nextEstimatedFrameTime.QuadPart;
         }
         start=double(animationStart)/frequency.QuadPart;LARGE_INTEGER begin{};begin.QuadPart=animationStart;
-        for(auto&e:animations)e.animation->SetAbsoluteBeginTime(begin);
+        for(auto&e:animations)e->SetAbsoluteBeginTime(begin);
         HRESULT hr=device->Commit();if(FAILED(hr)){Log(L"Animate",hr);End(true);return;}
-        animations.clear();animationIndex.clear();
+        animations.clear();animationIndex.clear();motionCurves.clear();
         SyncHoverTimer();
         if(seconds<=0){FinishTransition();return;}
         Schedule(std::max(0.,start+seconds-Now())+frameSeconds);
@@ -2740,7 +2773,7 @@ public:
             float radius=SystemCornerRadius(i.source,v->dpi);
             bool rebound=RebindRestoredSample(*v,i,r);
             if(EnsureExitShadow(*v,i)){AnimateShadow(i,true);rebound=true;}
-            if(std::abs(restored.x-i.original.x)<.1&&std::abs(restored.y-i.original.y)<.1&&std::abs(restored.w-i.original.w)<.1&&std::abs(restored.h-i.original.h)<.1&&radius==i.nativeRadius&&i.radiusTo==ExitRadius(*v,i)){if(rebound)device->Commit();return;}
+            if(std::abs(restored.x-i.original.x)<.1&&std::abs(restored.y-i.original.y)<.1&&std::abs(restored.w-i.original.w)<.1&&std::abs(restored.h-i.original.h)<.1&&radius==i.nativeRadius&&i.radius.to==ExitRadius(*v,i)){if(rebound)device->Commit();return;}
             if(animate){progress=CurrentProgress();CaptureMotion();}
             i.original=restored;i.nativeRadius=radius;
             if(animate)Animate(0,true);
@@ -2787,7 +2820,7 @@ public:
         AnimationClock(false);captureActive=false;
         ResetGesture();RemoveProp(controller,kOverviewProperty);
         if(timer)CancelWaitableTimer(timer);idleTimer=false;
-        animations.clear();animationIndex.clear();
+        animations.clear();animationIndex.clear();motionCurves.clear();
         bool visible=std::any_of(views.begin(),views.end(),[](const auto&v){return v->hwnd&&IsWindowVisible(v->hwnd);});
         phase=Phase::Hidden;
         if(foregroundHook){UnhookWinEvent(foregroundHook);foregroundHook=nullptr;}
@@ -2828,8 +2861,7 @@ public:
         return dx*dx+dy*dy<=r*r;
     }
     int HitAt(const View&v,POINT p,double now){
-        const double u=seconds<=0?1:(now-start)/seconds,fraction=Curve(u);
-        auto hit=[&](int n){if(n<0||size_t(n)>=v.items.size())return false;const auto&i=v.items[n];Box b=CurrentBox(i,fraction,u);
+        auto hit=[&](int n){if(n<0||size_t(n)>=v.items.size())return false;const auto&i=v.items[n];Box b=CurrentBoxAt(i,now);
             if(RoundedHit(b,phase==Phase::Settled?OverviewRadius(v,b):CurrentRadius(i,now),p))return true;
             if(!i.label||(phase!=Phase::Settled&&CurrentLabelOpacity(i,now)<=.01))return false;
             double x=b.x+(b.w-i.target.w)*.5,y=b.bottom()-v.dpi;
@@ -3405,7 +3437,10 @@ static void Uninit(){if(taskbar)RemoveProp(taskbar,kBridgeProperty);taskbar=null
 #ifndef SCATTER_STANDALONE
 static void ReadSettings(){
     scatter::g_winTab=Wh_GetIntSetting(L"replaceWinTab")!=0;scatter::g_duration=Wh_GetIntSetting(L"durationMs");
-    scatter::g_foldTaskbar=Wh_GetIntSetting(L"foldTaskbar")!=0;
+    auto background=Wh_GetStringSetting(L"backgroundMode");
+    scatter::g_foldTaskbar=!background||!*background||!wcscmp(background,L"fold");
+    scatter::g_replaceBackground=!(background&&!wcscmp(background,L"native"));
+    if(background)Wh_FreeStringSetting(background);
     auto mode=Wh_GetStringSetting(L"memoryMode");
     scatter::g_memoryMode=mode&&!wcscmp(mode,L"resident")?1:mode&&!wcscmp(mode,L"saver")?2:0;
     if(mode)Wh_FreeStringSetting(mode);
