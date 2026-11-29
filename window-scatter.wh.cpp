@@ -1016,7 +1016,7 @@ struct Motion {
     double lower=-HUGE_VAL,upper=HUGE_VAL;
     static Motion Still(double value){return {value,value};}
     double EndTime()const{return delay+duration;}
-    bool Moving()const{return duration>0&&(std::abs(to-from)>.00001||std::abs(velocity)>.00001);}
+    bool Moving()const{return EndTime()>0&&duration>0&&(std::abs(to-from)>.00001||std::abs(velocity)>.00001);}
     MotionSample Sample(double elapsed)const{
         if(duration<=0||elapsed>=EndTime())return {to,0};
         if(elapsed<delay)return {from,0};
@@ -1048,6 +1048,10 @@ struct Motion {
         return {value+velocity*duration*carry,slope/duration+velocity*carrySlope};
     }
     Motion Retarget(double target,double seconds,double elapsed,MotionPath shape=MotionPath::Direct,double wait=0)const{
+        if(seconds<=0)return Still(target).Bounded(lower,upper);
+        // An unchanged destination keeps the original curve and deadline.
+        // A negative delay is simply a curve that began before this handoff.
+        if(target==to){Motion result=*this;result.delay-=elapsed;return result;}
         auto current=Sample(elapsed);
         // A stagger is a rest hold, never a reason to stop an already moving channel.
         wait=std::abs(current.velocity)>.00001?0:std::clamp(wait,0.,seconds);
@@ -1063,8 +1067,9 @@ struct Motion {
 };
 struct BoxMotion {
     Motion x,y,w,h;
+    double EndTime()const{return std::max({x.EndTime(),y.EndTime(),w.EndTime(),h.EndTime()});}
     static BoxMotion Still(Box b){return {Motion::Still(b.x),Motion::Still(b.y),Motion::Still(b.w).Bounded(0,HUGE_VAL),Motion::Still(b.h).Bounded(0,HUGE_VAL)};}
-    Box From()const{return {x.from,y.from,w.from,h.from};}
+    Box From()const{return Value(0);}
     Box To()const{return {x.to,y.to,w.to,h.to};}
     Box Value(double elapsed)const{return {x.Sample(elapsed).value,y.Sample(elapsed).value,w.Sample(elapsed).value,h.Sample(elapsed).value};}
     Box Velocity(double elapsed)const{return {x.Sample(elapsed).velocity,y.Sample(elapsed).velocity,w.Sample(elapsed).velocity,h.Sample(elapsed).velocity};}
@@ -1076,7 +1081,6 @@ struct BoxMotion {
 };
 // Deliberate choreography lives here; rendering and sampling contain no scene-specific timing.
 struct MotionStyle {
-    static double Duration(int milliseconds,double remaining,bool reflow){return milliseconds*.001*(reflow?1.:std::clamp(remaining,0.,1.));}
     static double Caption(double seconds){return (seconds+std::min(.12,seconds*.28))*.5;}
     static double TaskbarDelay(double seconds,bool openingAtRest){return openingAtRest?seconds*.12:0;}
     static double ShadowDelay(double seconds,bool appearingFromRest){return appearingFromRest?seconds*.65:0;}
@@ -1346,9 +1350,8 @@ public:
             if(a.phase==Phase::Opening||a.phase==Phase::Settled)PostMessage(a.controller,kRefreshHover,0,0);}}
     };
     LARGE_INTEGER frequency{};
-    double start=0,seconds=0,from=0,to=1,progress=0;
-    double capturedAt=0,captureProgress=0;
-    bool captureActive=false,clockBoosted=false;
+    double start=0,seconds=0,capturedAt=0;
+    bool clockBoosted=false;
     using BoostClock=HRESULT(WINAPI*)(BOOL);
     BoostClock boostClock=nullptr;bool clockChecked=false;
     LONGLONG animationStart=0;
@@ -1994,7 +1997,7 @@ public:
         ++layoutPasses;
 #endif
         HWND candidate=keyboardSelection||gestureToken?selectedSource:nullptr;
-        CaptureMotion();ClearSelection();if(removed.contains(pressedButtonSource)){pressedButtonSource=nullptr;pressedButton=WindowButton::None;}
+        capturedAt=Now();ClearSelection();if(removed.contains(pressedButtonSource)){pressedButtonSource=nullptr;pressedButton=WindowButton::None;}
         if(removed.contains(middlePress.source))middlePress={};
         if(removed.contains(leftPress.source))leftPress={};
         if(removed.contains(rightPress.source)){if(GetCapture()==rightPress.view)ReleaseCapture();rightPress={};}
@@ -2011,7 +2014,7 @@ public:
             }
         }
         if(!remaining){End(true);return;}
-        RememberLayout();FollowNativeZOrder();progress=1;Animate(1,true,true);
+        RememberLayout();FollowNativeZOrder();Animate(1,true);
         RestoreKeyboardSelection(candidate);
     }
     void Cleanup(){
@@ -2107,10 +2110,10 @@ public:
         ++layoutPasses;
 #endif
         HWND candidate=keyboardSelection||gestureToken?selectedSource:nullptr;
-        progress=CurrentProgress();CaptureMotion();ClearSelection();BuildGuard guard(*this);
+        capturedAt=Now();ClearSelection();BuildGuard guard(*this);
         for(auto&v:views){AnchorCurrentLayout(*v);auto layout=Arrange(*v);if(layout.size()!=v->items.size()){End(false);return;}
             for(size_t n=0;n<layout.size();++n){auto&i=v->items[n];i.target=layout[n];if(i.borderFill)i.borderFill->SetContent(nullptr);i.borderSurface.Reset();if(!CreateTitle(*v,i)){End(false);return;}}}
-        RememberLayout();FollowNativeZOrder();Animate(1,true,true);
+        RememberLayout();FollowNativeZOrder();Animate(1,true);
         RestoreKeyboardSelection(candidate);
     }
     void SceneChanged(HWND source,bool deferLayout=false){
@@ -2423,7 +2426,7 @@ public:
     bool Begin(){
         if(phase!=Phase::Hidden||building)return false;
         CancelWaitableTimer(timer);idleTimer=false;
-        previous=GetForegroundWindow();chosen=nullptr;progress=0;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);ULONG openingRequest=taskbarOrder.Refresh();
+        previous=GetForegroundWindow();chosen=nullptr;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);ULONG openingRequest=taskbarOrder.Refresh();
         const ULONGLONG taskbarDeadline=GetTickCount64()+150;
         memoryPressure=settings.memoryMode==MemoryMode::Automatic&&LowMemory();
         if(!EnsureDevice()){building=false;return false;}
@@ -2464,9 +2467,6 @@ public:
         GetCursorPos(&lastPointer);
         for(auto&v:views)if(v->hwnd&&(!CreateDesktop(*v)||!CreateTaskbar(*v))){building=false;End(false);return false;}
         StaticPose(0);
-        // A new scene has no outgoing animation. Capture while still Hidden,
-        // before marking the visible overlays as Opening for input handling.
-        CaptureMotion();
         if(FAILED(device->Commit())){building=false;End(false);return false;}
         device->WaitForCommitCompletion();
         phase=Phase::Opening;SetProp(controller,kOverviewProperty,reinterpret_cast<HANDLE>(kShellAck));
@@ -2477,7 +2477,7 @@ public:
         destroyHook=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_HIDE,nullptr,Event,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
         windowStateHook=SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,nullptr,WindowStateEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
         geometryHook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE,nullptr,WindowStateEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-        building=false;Animate(1,true);return true;
+        building=false;Animate(1);return true;
     }
     ComPtr<IDCompositionAnimation> MakeAnimation(const Motion&motion){
         if(!motion.Moving())return {};
@@ -2489,7 +2489,7 @@ public:
         if(motion.velocity==0){normalized.lower=-HUGE_VAL;normalized.upper=HUGE_VAL;}
         auto [cached,inserted]=motionCurves.try_emplace(normalized.Key());auto&segments=cached->second;
         if(inserted){
-            constexpr int parts=12;double dt=normalized.duration/parts;
+            constexpr int parts=12;double first=std::max(0.,normalized.delay),dt=(normalized.EndTime()-first)/parts;
             auto segment=[&](auto&&self,double begin,double end,int depth)->void{
                 double span=end-begin;auto a=normalized.Sample(begin),b=normalized.Sample(end);
                 double c2=(3*(b.value-a.value)/span-2*a.velocity-b.velocity)/span;
@@ -2501,7 +2501,7 @@ public:
                 if(depth<12&&error>1e-5){double mid=(begin+end)*.5;self(self,begin,mid,depth+1);self(self,mid,end,depth+1);return;}
                 segments.push_back({begin,a.value,a.velocity,c2,c3});
             };
-            for(int n=0;n<parts;++n)segment(segment,normalized.delay+n*dt,normalized.delay+(n+1)*dt,0);
+            for(int n=0;n<parts;++n)segment(segment,first+n*dt,first+(n+1)*dt,0);
         }
         if(motion.delay>0)animation->AddCubic(0,float(motion.from),0,0,0);
         for(const auto&segment:segments)animation->AddCubic(segment.begin,float(motion.from+scale*segment.value),
@@ -2552,6 +2552,7 @@ public:
     Box CurrentTaskbarBox(const View&v,double now)const{return v.taskbar.motion.Value(now-start);}
     Box CurrentTaskbarBox(const View&v)const{return CurrentTaskbarBox(v,Now());}
     void StaticPose(double p){
+        seconds=0;
         for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;Box b=Mix(bar.shown,bar.hidden,p);bar.motion=BoxMotion::Still(b);
             bar.position->SetOffsetX(float(b.x));bar.position->SetOffsetY(float(b.y));SetTaskbarShadowEdge(*v,float(TaskbarShadowEdge(*v,b)));}
         for(auto&v:views)for(auto&i:v->items){
@@ -2580,21 +2581,10 @@ public:
     }
     Box CurrentBoxAt(const Item&i,double now)const{return i.motion.Value(now-start);}
     Box CurrentBox(const Item&i)const{return CurrentBoxAt(i,Now());}
-    void CaptureMotion(){
-        capturedAt=Now();captureProgress=progress;captureActive=phase==Phase::Opening||phase==Phase::Closing;
-        // Keep the outgoing tracks immutable during preparation. All channels
-        // are sampled together at the compositor handoff, not copied field by field.
-    }
-    double CurrentProgress(double now)const{
-        if(phase==Phase::Settled)return 1;
-        if(phase==Phase::Hidden)return 0;
-        return from+(to-from)*Curve(seconds<=0?1:(now-start)/seconds);
-    }
-    double CurrentProgress()const{return CurrentProgress(Now());}
-    void Animate(double destination,bool captured=false,bool reflow=false){
-        if(!captured)CaptureMotion();animations.clear();animationIndex.clear();motionCurves.clear();
+    void Animate(double destination,bool reflow=false){
+        animations.clear();animationIndex.clear();motionCurves.clear();
         if(destination==0)for(auto&v:views)for(auto&i:v->items)if(!i.minimized||i.source==chosen)EnsureExitShadow(*v,i);
-        const bool continuing=captureActive;
+        const bool continuing=(phase==Phase::Opening||phase==Phase::Closing)&&seconds>0;
         LARGE_INTEGER qpc;QueryPerformanceCounter(&qpc);animationStart=qpc.QuadPart;
         DCOMPOSITION_FRAME_STATISTICS stats{};
         if(SUCCEEDED(device->GetFrameStatistics(&stats))){
@@ -2604,17 +2594,15 @@ public:
                 animationStart=stats.nextEstimatedFrameTime.QuadPart;
         }
         const double sampledAt=double(animationStart)/frequency.QuadPart,elapsed=sampledAt-start;
-        if(continuing&&progress==captureProgress)progress=CurrentProgress(sampledAt);
-        capturedAt=sampledAt;captureActive=false;
-        from=progress;to=destination;
+        capturedAt=sampledAt;
         BOOL enabled=TRUE;SystemParametersInfo(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);
-        seconds=MotionStyle::Duration(enabled?settings.duration:0,std::abs(to-from),reflow);
-        AnimationClock(seconds>0);
-        phase=to==1?Phase::Opening:Phase::Closing;
+        const double duration=enabled?settings.duration*.001:0;
+        seconds=0;phase=destination==1?Phase::Opening:Phase::Closing;
         for(auto&v:views)if(v->taskbar.position){auto&bar=v->taskbar;Box current=bar.motion.Value(elapsed);
             bool atButton=std::abs(current.x-bar.shown.x)+std::abs(current.y-bar.shown.y)<.1;
-            double delay=MotionStyle::TaskbarDelay(seconds,destination==1&&atButton&&!reflow);
-            bar.motion=bar.motion.Retarget(destination==1?bar.hidden:bar.shown,seconds,elapsed,MotionPath::Direct,delay);
+            double delay=MotionStyle::TaskbarDelay(duration,destination==1&&atButton&&!reflow);
+            bar.motion=bar.motion.Retarget(destination==1?bar.hidden:bar.shown,duration,elapsed,MotionPath::Direct,delay);
+            seconds=std::max(seconds,bar.motion.EndTime());
             BindMotion(bar.motion.x,[&](auto value){bar.position->SetOffsetX(value);});
             BindMotion(bar.motion.y,[&](auto value){bar.position->SetOffsetY(value);});
             int edge=TaskbarEdge(*v);auto boundary=(edge<2?bar.motion.y:bar.motion.x).Scaled(1,edge==0?bar.shown.h:edge==2?bar.shown.w:0);
@@ -2624,12 +2612,13 @@ public:
             MotionPath path=MotionStyle::Path(i.minimized&&i.source!=chosen&&!reflow,destination==1);
             double shadow=destination==0&&(!i.minimized||i.source==chosen)?1:0;
             auto currentShadow=i.shadowOpacity.Sample(elapsed);
-            double shadowDelay=MotionStyle::ShadowDelay(seconds,shadow>currentShadow.value&&currentShadow.value<.001);
-            i.motion=i.motion.Retarget(destination==1?i.target:ExitPose(i),seconds,elapsed,path);
-            i.labelOpacity=i.labelOpacity.Retarget(destination,MotionStyle::Caption(seconds),elapsed);
-            i.shadowOpacity=i.shadowOpacity.Retarget(shadow,seconds,elapsed,MotionPath::Direct,shadowDelay);
-            i.radius=i.radius.Retarget(destination==1?OverviewRadius(*v,i.target):ExitRadius(*v,i),seconds,elapsed,
+            double shadowDelay=MotionStyle::ShadowDelay(duration,shadow>currentShadow.value&&currentShadow.value<.001);
+            i.motion=i.motion.Retarget(destination==1?i.target:ExitPose(i),duration,elapsed,path);
+            i.labelOpacity=i.labelOpacity.Retarget(destination,MotionStyle::Caption(duration),elapsed);
+            i.shadowOpacity=i.shadowOpacity.Retarget(shadow,duration,elapsed,MotionPath::Direct,shadowDelay);
+            i.radius=i.radius.Retarget(destination==1?OverviewRadius(*v,i.target):ExitRadius(*v,i),duration,elapsed,
                 MotionPath::Direct,destination==0&&i.shadow.root?i.shadowOpacity.delay:0);
+            seconds=std::max({seconds,i.motion.EndTime(),i.labelOpacity.EndTime(),i.shadowOpacity.EndTime(),i.radius.EndTime()});
             AnimateShadow(i);
             BindMotion(i.motion.x,[&](auto value){i.position->SetOffsetX(value);});
             BindMotion(i.motion.y,[&](auto value){i.position->SetOffsetY(value);});
@@ -2659,6 +2648,7 @@ public:
         for(auto&e:animations)e->SetAbsoluteBeginTime(begin);
         HRESULT hr=device->Commit();if(FAILED(hr)){Log(L"Animate",hr);End(true);return;}
         animations.clear();animationIndex.clear();motionCurves.clear();
+        AnimationClock(seconds>0);
         SyncHoverTimer();
         if(seconds<=0){FinishTransition();return;}
         Schedule(std::max(0.,start+seconds-Now())+frameSeconds);
@@ -2666,7 +2656,7 @@ public:
     void FinishTransition(){
         if(phase!=Phase::Opening&&phase!=Phase::Closing)return;
         if(phase==Phase::Closing)RefreshRestoredGeometry(false);
-        progress=to;StaticPose(to);if(phase==Phase::Opening)DetachHiddenShadows();device->Commit();AnimationClock(false);
+        StaticPose(phase==Phase::Opening?1:0);if(phase==Phase::Opening)DetachHiddenShadows();device->Commit();AnimationClock(false);
         if(phase==Phase::Closing){End(true);return;}
         phase=Phase::Settled;SyncHoverTimer();PostMessage(controller,kRefreshHover,0,0);
     }
@@ -2732,7 +2722,7 @@ public:
                 }
                 continue;
             }
-            if(!changed&&!freshLayout){progress=CurrentProgress();CaptureMotion();}
+            if(!changed&&!freshLayout)capturedAt=Now();
             changed=true;
             if(!minimized){
                 RebindRestoredSample(*v,i,r);
@@ -2759,10 +2749,7 @@ public:
             }
         }
         RememberLayout();FollowNativeZOrder();
-        // Layout and title preparation may take time while DWM keeps closing.
-        // Capture afterwards so the new animation never rewinds to an old pose.
-        if(freshLayout){progress=CurrentProgress();CaptureMotion();}
-        Animate(1,true,changed||targetsChanged);RestoreKeyboardSelection(candidate);return true;
+        Animate(1,changed||targetsChanged);RestoreKeyboardSelection(candidate);return true;
     }
     void RefreshRestoredGeometry(bool animate=true){
         if(phase==Phase::Opening||phase==Phase::Settled){ReconcileWindowStates();return;}
@@ -2774,16 +2761,15 @@ public:
             bool rebound=RebindRestoredSample(*v,i,r);
             if(EnsureExitShadow(*v,i)){AnimateShadow(i,true);rebound=true;}
             if(std::abs(restored.x-i.original.x)<.1&&std::abs(restored.y-i.original.y)<.1&&std::abs(restored.w-i.original.w)<.1&&std::abs(restored.h-i.original.h)<.1&&radius==i.nativeRadius&&i.radius.to==ExitRadius(*v,i)){if(rebound)device->Commit();return;}
-            if(animate){progress=CurrentProgress();CaptureMotion();}
             i.original=restored;i.nativeRadius=radius;
-            if(animate)Animate(0,true);
+            if(animate)Animate(0);
             return;
         }
     }
     void Close(HWND selection){
         if(phase==Phase::Hidden||phase==Phase::Closing)return;
         ResetGesture();RemoveProp(controller,kOverviewProperty);
-        progress=CurrentProgress();CaptureMotion();chosen=selection;
+        chosen=selection;
         if(restoreHook){UnhookWinEvent(restoreHook);restoreHook=nullptr;}restoreSource=nullptr;
         HWND target=chosen?chosen:previous;
         // Match the current native rectangle at handoff, including app-driven
@@ -2804,7 +2790,7 @@ public:
         // Anticipate foreground order while preserving topmost windows; the
         // foreground event then reconciles the exact native order.
         FollowNativeZOrder(target);
-        Animate(0,true);
+        Animate(0);
         // Submit motion before calling the native activation API: another
         // input queue may take ~100 ms to respond, while DWM keeps animating.
         if(phase==Phase::Closing){ActivateWindow(target,chosen!=nullptr);RefreshRestoredGeometry();}
@@ -2817,7 +2803,7 @@ public:
     }
     void End(bool restore,bool idle=true){
         if(hoverTimer){KillTimer(controller,kHoverTimer);hoverTimer=false;}
-        AnimationClock(false);captureActive=false;
+        AnimationClock(false);seconds=0;
         ResetGesture();RemoveProp(controller,kOverviewProperty);
         if(timer)CancelWaitableTimer(timer);idleTimer=false;
         animations.clear();animationIndex.clear();motionCurves.clear();
@@ -2847,7 +2833,7 @@ public:
         // Shared visuals own their private thumbnail references. Release visual
         // trees and destroy destinations; don't treat private IDs as public registrations.
         for(auto&v:views){v->items.clear();v->desktop.Reset();v->wallpaperSurface.Reset();v->windows.Reset();v->root.Reset();v->target.Reset();if(v->hwnd)DestroyWindow(v->hwnd);}
-        views.clear();previous=chosen=selectedSource=pressedButtonSource=nullptr;pressedButton=WindowButton::None;leftPress={};middlePress={};rightPress={};keyboardSelection=false;progress=0;
+        views.clear();previous=chosen=selectedSource=pressedButtonSource=nullptr;pressedButton=WindowButton::None;leftPress={};middlePress={};rightPress={};keyboardSelection=false;
         if(device)device->Commit(); // Submit the filter-input detachments from Item destruction.
         if(idle&&timer&&device){
             if(ShouldReleaseGraphics())PostMessage(controller,kReleaseInactive,0,0);
