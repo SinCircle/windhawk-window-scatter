@@ -1027,11 +1027,14 @@ struct Motion {
         if(path==MotionPath::Return){h=p+.55*p*(1-p)*(2-p);dh=2.1-3.3*p+1.65*p*p;}
         double value=from+(to-from)*h,slope=(to-from)*dh*dp;
         if(velocity*(to-from)>0){
-            // Momentum toward the target advances its remaining distance
-            // monotonically. Adding a free velocity offset here would overshoot
-            // on a same-target reflow whose destination is already nearby.
-            double rate=velocity*duration/(to-from),decay=std::exp(-rate*u);
-            return {to-(to-value)*decay,(slope+rate*(to-value))*decay/duration};
+            // Inherited momentum decays instead of driving the entire new
+            // easing curve. The previous constant drive added a second speed
+            // peak even when the destination changed by a fraction of a pixel.
+            // This positive remaining-distance factor retains the exact initial
+            // velocity and cannot overshoot. 18 is twice the base curve's damping.
+            double rate=velocity*duration/(to-from),damping=1+18*u;
+            double decay=std::exp(-rate*u/damping),drive=rate/(damping*damping);
+            return {to-(to-value)*decay,(slope+drive*(to-value))*decay/duration};
         }
         double carry=u*std::pow(1-u,3),carrySlope=std::pow(1-u,2)*(1-4*u);
         double direction=velocity<0?-1:1,boundary=velocity<0?lower:upper;
@@ -1124,11 +1127,19 @@ class TaskbarOrder {
                     if(SUCCEEDED(hr))hr=automation->CreateCacheRequest(&cache);
                     if(SUCCEEDED(hr))hr=cache->AddProperty(UIA_AutomationIdPropertyId);
                     if(SUCCEEDED(hr))hr=cache->AddProperty(UIA_BoundingRectanglePropertyId);
+                    if(SUCCEEDED(hr))hr=cache->AddProperty(UIA_IsOffscreenPropertyId);
                     if(SUCCEEDED(hr))hr=root->FindAllBuildCache(TreeScope_Descendants,condition.Get(),cache.Get(),&buttons);
                     if(FAILED(hr))continue;int count=0;buttons->get_Length(&count);HMONITOR monitor=MonitorFromWindow(bar,MONITOR_DEFAULTTONEAREST);
-                    for(int n=0;n<count;++n){ComPtr<IUIAutomationElement> button;BSTR id=nullptr;RECT bounds{};
+                    MONITORINFO mi{sizeof(mi)};RECT barBounds{};
+                    if(!GetMonitorInfo(monitor,&mi)||!GetWindowRect(bar,&barBounds))continue;
+                    for(int n=0;n<count;++n){ComPtr<IUIAutomationElement> button;BSTR id=nullptr;RECT bounds{},overlap{};BOOL offscreen=TRUE;
                         if(FAILED(buttons->GetElement(n,&button)))continue;
-                        button->get_CachedAutomationId(&id);button->get_CachedBoundingRectangle(&bounds);
+                        // Shell startup and auto-hide can publish placeholder rectangles.
+                        // Never sort or animate from those coordinates.
+                        if(FAILED(button->get_CachedBoundingRectangle(&bounds))||FAILED(button->get_CachedIsOffscreen(&offscreen))||offscreen||
+                            bounds.right<=bounds.left||bounds.bottom<=bounds.top||bounds.left<mi.rcMonitor.left||bounds.top<mi.rcMonitor.top||
+                            bounds.right>mi.rcMonitor.right||bounds.bottom>mi.rcMonitor.bottom||!IntersectRect(&overlap,&bounds,&barBounds))continue;
+                        button->get_CachedAutomationId(&id);
                         if(id&&wcsncmp(id,L"Window: ",8)==0){HWND source=reinterpret_cast<HWND>(static_cast<UINT_PTR>(wcstoull(id+8,nullptr,0)));
                             if(IsWindow(source))result.push_back({source,monitor,WindowGroupKey(source),double(bounds.left),double(bounds.top),double(bounds.right-bounds.left),double(bounds.bottom-bounds.top)});}
                         SysFreeString(id);
@@ -1148,10 +1159,11 @@ public:
         for(;;){{std::lock_guard<std::mutex> lock(mutex);if(published>=ticket)return snapshot;}
             ULONGLONG now=GetTickCount64();if(now>=until)return {};WaitForSingleObject(completed,DWORD(until-now));}
     }
-    std::vector<TaskbarEntry> Read(){std::lock_guard<std::mutex> lock(mutex);return snapshot;}
+    std::vector<TaskbarEntry> Read(ULONG ticket=0){std::lock_guard<std::mutex> lock(mutex);return published>=ticket?snapshot:std::vector<TaskbarEntry>{};}
     bool Running()const{return thread!=nullptr;}
     void Stop(){if(stop)SetEvent(stop);if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);thread=nullptr;}
-        if(request){CloseHandle(request);request=nullptr;}if(stop){CloseHandle(stop);stop=nullptr;}if(completed){CloseHandle(completed);completed=nullptr;}}
+        if(request){CloseHandle(request);request=nullptr;}if(stop){CloseHandle(stop);stop=nullptr;}if(completed){CloseHandle(completed);completed=nullptr;}
+        std::lock_guard<std::mutex> lock(mutex);snapshot.clear();published=0;}
     ~TaskbarOrder(){Stop();}
 };
 struct Settings{
@@ -1266,6 +1278,7 @@ struct Item {
 };
 struct View {
     HWND hwnd=nullptr;HMONITOR monitor=nullptr;RECT bounds{};float dpi=1;
+    MONITORINFO display{sizeof(MONITORINFO)};
     std::vector<Item> items;int selected=-1;
     std::vector<int> hitOrder; // Front to back, matching the visual tree.
     std::vector<HWND> visualOrder;
@@ -1309,6 +1322,7 @@ public:
     std::vector<DesktopCache> desktopCache;
     OpeningLayouts openingLayouts;
     TaskbarOrder taskbarOrder;
+    ULONG sceneTaskbarRequest=0;
     PrivateDwm api;
     std::vector<std::unique_ptr<View>> views;
     Settings settings;Phase phase=Phase::Hidden;
@@ -1317,6 +1331,7 @@ public:
     struct LeftPress {HWND view=nullptr,source=nullptr;DWORD process=0;} leftPress;
     struct MiddlePress {HWND view=nullptr,source=nullptr;DWORD process=0;bool group=false;} middlePress;
     struct RightPress {HWND view=nullptr,source=nullptr;DWORD process=0;bool minimized=false,minimizeOthers=false;} rightPress;
+    DWORD actionInput=0;bool retainActionFocus=false;
     POINT lastPointer{};
     bool keyboardSelection=false,hoverTimer=false;
     UINT gestureToken=0;
@@ -1418,6 +1433,28 @@ public:
         HWND focus=nullptr;POINT p{};GetCursorPos(&p);HMONITOR monitor=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);
         for(auto&v:views)if(v->hwnd&&(!focus||v->monitor==monitor))focus=v->hwnd;
         if(focus){SetForegroundWindow(focus);SetFocus(focus);}
+    }
+    void RememberActionInput(bool accepted){
+        if(!accepted)return;
+        LASTINPUTINFO input{sizeof(input)};retainActionFocus=GetLastInputInfo(&input)!=FALSE;actionInput=input.dwTime;
+    }
+    bool RetainOverviewFocus(HWND foreground){
+        // An app may activate itself (or the next overview source) while handling
+        // our asynchronous state command. Only reclaim that command's focus:
+        // any subsequent user input or a window outside this scene ends the lease.
+        LASTINPUTINFO input{sizeof(input)};
+        if(!retainActionFocus||!GetLastInputInfo(&input)||input.dwTime!=actionInput){retainActionFocus=false;return false;}
+        for(const auto&v:views)for(const auto&i:v->items)if(i.source==foreground){
+            DWORD process=0;GetWindowThreadProcessId(foreground,&process);
+            if(process&&(!i.sourceProcess||process==i.sourceProcess)){FocusOverview();return IsOurWindow(GetForegroundWindow());}
+        }
+        retainActionFocus=false;return false;
+    }
+    bool DisplayLayoutChanged()const{
+        for(const auto&v:views){MONITORINFO current{sizeof(current)};
+            if(!GetMonitorInfo(v->monitor,&current)||!EqualRect(&current.rcMonitor,&v->display.rcMonitor)||!EqualRect(&current.rcWork,&v->display.rcWork))return true;
+        }
+        return false;
     }
     static void CALLBACK Event(HWINEVENTHOOK,DWORD event,HWND hwnd,LONG object,LONG child,DWORD,DWORD){
         App*a=instance;if(!a||a->phase==Phase::Hidden)return;
@@ -2044,7 +2081,7 @@ public:
     }
     static BOOL CALLBACK AddMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM param){
         auto&a=*reinterpret_cast<App*>(param);MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfo(monitor,&mi))return TRUE;
-        auto v=std::make_unique<View>();v->monitor=monitor;v->bounds=mi.rcMonitor;a.views.push_back(std::move(v));return TRUE;
+        auto v=std::make_unique<View>();v->monitor=monitor;v->bounds=mi.rcMonitor;v->display=mi;a.views.push_back(std::move(v));return TRUE;
     }
     static bool Bounds(HWND hwnd,RECT&r){
         if(!IsIconic(hwnd))return SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))||GetWindowRect(hwnd,&r);
@@ -2058,9 +2095,22 @@ public:
             OffsetRect(&r,monitor.rcWork.left-monitor.rcMonitor.left,monitor.rcWork.top-monitor.rcMonitor.top);
         return r.right>r.left&&r.bottom>r.top;
     }
+    static bool ValidTaskbarButton(const View&v,const Box&b){
+        return std::isfinite(b.x)&&std::isfinite(b.y)&&std::isfinite(b.w)&&std::isfinite(b.h)&&b.w>0&&b.h>0&&
+            b.x>=0&&b.y>=0&&b.right()<=v.bounds.right-v.bounds.left&&b.bottom()<=v.bounds.bottom-v.bounds.top;
+    }
+    static std::vector<int> ShelfOrder(const View&v,bool liveReflow=true){
+        std::vector<int> small;for(size_t n=0;n<v.items.size();++n)if(v.items[n].minimized)small.push_back(int(n));
+        std::stable_sort(small.begin(),small.end(),[&](int a,int b){
+            const auto&x=v.items[a];const auto&y=v.items[b];bool oldX=liveReflow&&x.anchorMinimized&&x.layoutAnchor.w>0,oldY=liveReflow&&y.anchorMinimized&&y.layoutAnchor.w>0;
+            if(x.taskbarRank!=y.taskbarRank)return x.taskbarRank<y.taskbarRank;
+            if(x.groupKey!=y.groupKey)return x.groupKey<y.groupKey;
+            if(oldX!=oldY)return oldX;return oldX&&x.layoutAnchor.x<y.layoutAnchor.x;
+        });return small;
+    }
     static bool AssignTaskbarOrder(View&v,const std::vector<TaskbarEntry>&order){
-        bool changed=false;
-        for(auto&i:v.items){int previousRank=i.taskbarRank;i.taskbarRank=INT_MAX;
+        auto previousOrder=ShelfOrder(v);
+        for(auto&i:v.items){i.taskbarRank=INT_MAX;
             // Uncombined sibling buttons have their own HWND and order. Group
             // rank is a fallback only when no exact window button is present.
             for(size_t n=0;n<order.size();++n)if(order[n].window==i.source)
@@ -2069,18 +2119,18 @@ public:
                 i.taskbarRank=std::min(i.taskbarRank,int(n)+(order[n].monitor==v.monitor?0:10000));
             const TaskbarEntry*best=nullptr;int rank=INT_MAX;
             for(const auto&entry:order){
-                if(entry.w<=0||entry.h<=0||(entry.window!=i.source&&entry.group!=i.groupKey))continue;
+                if(entry.monitor!=v.monitor||!ValidTaskbarButton(v,{entry.x-v.bounds.left,entry.y-v.bounds.top,entry.w,entry.h})||(entry.window!=i.source&&entry.group!=i.groupKey))continue;
                 int score=(entry.monitor==v.monitor?0:2)+(entry.window==i.source?0:1);
                 if(score<rank){rank=score;best=&entry;}
             }
             i.taskbarButton={};if(best&&best->monitor==v.monitor)i.taskbarButton={best->x-v.bounds.left,best->y-v.bounds.top,best->w,best->h};
-            if(i.minimized){changed|=previousRank!=i.taskbarRank;i.minimizedOrigin=TaskbarOrigin(v,i);}
+            if(i.minimized)i.minimizedOrigin=TaskbarOrigin(v,i);
         }
-        return changed;
+        return previousOrder!=ShelfOrder(v);
     }
     static Box TaskbarOrigin(const View&v,const Item&i){
         Box button=i.taskbarButton;
-        if(button.w<=0||button.h<=0){
+        if(!ValidTaskbarButton(v,button)){
             // A missing fresh snapshot falls back to this monitor's current
             // taskbar edge; no older button coordinates are retained.
             MONITORINFO mi{sizeof(mi)};double width=v.bounds.right-v.bounds.left,height=v.bounds.bottom-v.bounds.top;
@@ -2091,17 +2141,19 @@ public:
                 else if(mi.rcWork.left>mi.rcMonitor.left){button.x=0;button.y=std::clamp(i.target.cy(),24.*v.dpi,height-24*v.dpi)-24*v.dpi;}
                 else if(mi.rcWork.right<mi.rcMonitor.right){button.x=mi.rcWork.right-v.bounds.left;button.y=std::clamp(i.target.cy(),24.*v.dpi,height-24*v.dpi)-24*v.dpi;}
             }
+            button.w=std::min(button.w,width);button.h=std::min(button.h,height);
+            button.x=std::clamp(button.x,0.,std::max(0.,width-button.w));button.y=std::clamp(button.y,0.,std::max(0.,height-button.h));
         }
         double inset=std::min(double(OverviewRadius(v,button))*.25,std::max(0.,(button.w-1)*.5));
         button.x+=inset;button.w-=2*inset;
         return button;
     }
-    void ApplyTaskbarOrder(View&v){AssignTaskbarOrder(v,taskbarOrder.Read());}
+    void ApplyTaskbarOrder(View&v){AssignTaskbarOrder(v,taskbarOrder.Read(sceneTaskbarRequest));}
     void TaskbarChanged(){
         if(phase!=Phase::Opening&&phase!=Phase::Settled)return;
         // Button geometry affects the exit destination, not the overview layout.
-        // Only a changed shelf rank requires solving the layout again.
-        auto order=taskbarOrder.Read();bool changed=false;
+        // Only a changed relative shelf order requires solving the layout again.
+        auto order=taskbarOrder.Read(sceneTaskbarRequest);bool changed=false;
         for(auto&v:views)changed|=AssignTaskbarOrder(*v,order);
         if(changed)Relayout();
     }
@@ -2174,14 +2226,8 @@ public:
     static std::vector<Box> Arrange(View&v,bool liveReflow=true,OpeningLayouts*opening=nullptr){
         double pad=28*v.dpi,gap=12*v.dpi,caption=26*v.dpi;
         Box area{pad,pad,std::max(1.,double(v.bounds.right-v.bounds.left)-2*pad),std::max(1.,double(v.bounds.bottom-v.bounds.top)-2*pad)};
-        std::vector<int> normal,small;std::vector<Box> sources,anchors,result(v.items.size());
-        for(size_t n=0;n<v.items.size();++n)(v.items[n].minimized?small:normal).push_back(int(n));
-        std::stable_sort(small.begin(),small.end(),[&](int a,int b){
-            const auto&x=v.items[a];const auto&y=v.items[b];bool oldX=liveReflow&&x.anchorMinimized&&x.layoutAnchor.w>0,oldY=liveReflow&&y.anchorMinimized&&y.layoutAnchor.w>0;
-            if(x.taskbarRank!=y.taskbarRank)return x.taskbarRank<y.taskbarRank;
-            if(x.groupKey!=y.groupKey)return x.groupKey<y.groupKey;
-            if(oldX!=oldY)return oldX;return oldX&&x.layoutAnchor.x<y.layoutAnchor.x;
-        });
+        std::vector<int> normal,small=ShelfOrder(v,liveReflow);std::vector<Box> sources,anchors,result(v.items.size());
+        for(size_t n=0;n<v.items.size();++n)if(!v.items[n].minimized)normal.push_back(int(n));
         if(!small.empty()){
             // Keep the shelf in one shallow row. Crowding reduces horizontal
             // gaps first, then uniformly scales tiles; it never adds rows.
@@ -2326,6 +2372,7 @@ public:
         for(auto&v:a.views)if(v->monitor==mon){Item i;i.source=hwnd;i.minimized=IsIconic(hwnd)!=FALSE;i.original={double(bounds.left-v->bounds.left),double(bounds.top-v->bounds.top),double(bounds.right-bounds.left),double(bounds.bottom-bounds.top)};v->items.push_back(std::move(i));break;}return TRUE;
     }
     bool CreateView(View&v){
+        GetMonitorInfo(v.monitor,&v.display);
         RECT r=v.bounds;
         // A wallpaper scene can occlude the desktop. Native-background mode
         // has no redirection bitmap: only previews cover the original desktop.
@@ -2426,7 +2473,7 @@ public:
     bool Begin(){
         if(phase!=Phase::Hidden||building)return false;
         CancelWaitableTimer(timer);idleTimer=false;
-        previous=GetForegroundWindow();chosen=nullptr;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);ULONG openingRequest=taskbarOrder.Refresh();
+        previous=GetForegroundWindow();chosen=nullptr;BuildGuard guard(*this);RefreshAccent();taskbarOrder.Start(controller);sceneTaskbarRequest=taskbarOrder.Refresh();
         const ULONGLONG taskbarDeadline=GetTickCount64()+150;
         memoryPressure=settings.memoryMode==MemoryMode::Automatic&&LowMemory();
         if(!EnsureDevice()){building=false;return false;}
@@ -2445,7 +2492,7 @@ public:
         // The deadline covers the whole request, including overlapped work.
         // Do not add another 150 ms after graphics/source preparation.
         const ULONGLONG now=GetTickCount64();
-        auto openingOrder=taskbarOrder.Fresh(needsTaskbarOrder&&now<taskbarDeadline?DWORD(taskbarDeadline-now):0,openingRequest);
+        auto openingOrder=taskbarOrder.Fresh(needsTaskbarOrder&&now<taskbarDeadline?DWORD(taskbarDeadline-now):0,sceneTaskbarRequest);
         size_t count=0;
         for(auto&v:views)if(v->hwnd){
             std::stable_sort(v->items.begin(),v->items.end(),[](const Item&a,const Item&b){
@@ -2808,7 +2855,7 @@ public:
         if(timer)CancelWaitableTimer(timer);idleTimer=false;
         animations.clear();animationIndex.clear();motionCurves.clear();
         bool visible=std::any_of(views.begin(),views.end(),[](const auto&v){return v->hwnd&&IsWindowVisible(v->hwnd);});
-        phase=Phase::Hidden;
+        phase=Phase::Hidden;retainActionFocus=false;
         if(foregroundHook){UnhookWinEvent(foregroundHook);foregroundHook=nullptr;}
         if(destroyHook){UnhookWinEvent(destroyHook);destroyHook=nullptr;}
         if(restoreHook){UnhookWinEvent(restoreHook);restoreHook=nullptr;}
@@ -3139,10 +3186,12 @@ public:
             FinishSceneChanges();return 0;
         }
         case kSyncOrder:if(phase==Phase::Closing){HWND foreground=GetForegroundWindow();if(foreground==(chosen?chosen:previous)){RefreshRestoredGeometry();FollowNativeZOrder();device->Commit();}else if(!IsOurWindow(foreground))End(false);}return 0;
-        case kDismiss:if(!building&&phase!=Phase::Hidden&&(wp||(phase!=Phase::Closing&&!IsOurWindow(GetForegroundWindow()))))End(false);return 0;
+        case kDismiss:if(!building&&phase!=Phase::Hidden){HWND foreground=GetForegroundWindow();
+            if(wp||(phase!=Phase::Closing&&!IsOurWindow(foreground)&&!RetainOverviewFocus(foreground)))End(false);}return 0;
         case kAccentChanged:case WM_DWMCOLORIZATIONCOLORCHANGED:if(hwnd==controller)RefreshAccent();return 0;
         case WM_THEMECHANGED:desktopCache.clear();if(hwnd==controller)RefreshAccent();return 0;
-        case WM_DISPLAYCHANGE:case WM_DPICHANGED:case WM_SETTINGCHANGE:desktopCache.clear();taskbarOrder.Refresh();if(!building&&phase!=Phase::Hidden)PostMessage(controller,kDismiss,1,0);return 0;
+        case WM_SETTINGCHANGE:desktopCache.clear();taskbarOrder.Refresh();if(!building&&phase!=Phase::Hidden&&DisplayLayoutChanged())PostMessage(controller,kDismiss,1,0);return 0;
+        case WM_DISPLAYCHANGE:case WM_DPICHANGED:desktopCache.clear();taskbarOrder.Refresh();if(!building&&phase!=Phase::Hidden)PostMessage(controller,kDismiss,1,0);return 0;
         case WM_QUERYENDSESSION:return TRUE;
         case WM_ENDSESSION:if(wp)SetEvent(g_stopEvent);return 0;
         case WM_ERASEBKGND:return 1;
@@ -3167,7 +3216,7 @@ public:
             HWND pressed=std::exchange(pressedButtonSource,nullptr);auto button=std::exchange(pressedButton,WindowButton::None);if(GetCapture()==hwnd)ReleaseCapture();
             RECT client{};GetClientRect(hwnd,&client);if(press.view!=hwnd||!PtInRect(&client,point)||press.source!=(i<0?nullptr:v->items[i].source))return 0;
             DWORD process=0;if(press.source&&(!GetWindowThreadProcessId(press.source,&process)||(press.process&&process!=press.process)))return 0;
-            if(pressed){if(i>=0&&v->items[i].source==pressed&&ButtonAt(*v,i,point)==button){if(button==WindowButton::Close)RequestClose(v->items[i]);else if(button==WindowButton::Minimize)RequestMinimize(v->items[i]);}}
+            if(pressed){if(i>=0&&v->items[i].source==pressed&&ButtonAt(*v,i,point)==button){if(button==WindowButton::Close)RequestClose(v->items[i]);else if(button==WindowButton::Minimize)RememberActionInput(RequestMinimize(v->items[i]));}}
             else if(ButtonAt(*v,i,point)==WindowButton::None)Close(i<0?nullptr:v->items[i].source);}return 0;
         case WM_MBUTTONDOWN:if(v&&(phase==Phase::Settled||phase==Phase::Opening)){
             rightPress={};leftPress={};pressedButtonSource=nullptr;pressedButton=WindowButton::None;
@@ -3196,8 +3245,8 @@ public:
             if(pressed.view!=hwnd||!PtInRect(&client,point)||index<0||v->items[index].source!=pressed.source)return 0;
             DWORD process=0;if(!GetWindowThreadProcessId(pressed.source,&process)||(pressed.process&&process!=pressed.process)||
                 (IsIconic(pressed.source)!=FALSE)!=pressed.minimized)return 0;
-            if(pressed.minimizeOthers)RequestMinimizeOthers(pressed.source,pressed.process);
-            else if(pressed.minimized)RequestRestoreInOverview(v->items[index]);else RequestMinimize(v->items[index]);
+            if(pressed.minimizeOthers)RememberActionInput(RequestMinimizeOthers(pressed.source,pressed.process)!=0);
+            else RememberActionInput(pressed.minimized?RequestRestoreInOverview(v->items[index]):RequestMinimize(v->items[index]));
         }return 0;
         case WM_CANCELMODE:if(GetCapture()==hwnd)ReleaseCapture();[[fallthrough]];
         case WM_CAPTURECHANGED:pressedButtonSource=nullptr;pressedButton=WindowButton::None;leftPress={};middlePress={};rightPress={};return 0;
