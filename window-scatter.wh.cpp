@@ -2,7 +2,7 @@
 // @id              window-scatter
 // @name            Window Scatter
 // @description     An independent window overview for Windows 11, with spatial layouts, live previews and touchpad navigation.
-// @version         1.0.6
+// @version         1.0.7
 // @author          SinCircle
 // @include         windhawk.exe
 // @include         explorer.exe
@@ -1305,7 +1305,7 @@ public:
     HWND controller=nullptr;HANDLE timer=nullptr,lowMemoryEvent=nullptr;
     ComPtr<ABI::Windows::UI::ViewManagement::IUISettings3> uiSettings;
     EventRegistrationToken accentToken{};bool accentSubscribed=false;
-    HWINEVENTHOOK foregroundHook=nullptr,destroyHook=nullptr,restoreHook=nullptr,windowStateHook=nullptr,geometryHook=nullptr;
+    HWINEVENTHOOK foregroundHook=nullptr,destroyHook=nullptr,windowStateHook=nullptr,geometryHook=nullptr;
     ComPtr<IVirtualDesktopManager> desktops;
     ComPtr<ID3D11Device> d3d;
     ComPtr<IDXGIDevice> dxgi;
@@ -1326,7 +1326,7 @@ public:
     PrivateDwm api;
     std::vector<std::unique_ptr<View>> views;
     Settings settings;Phase phase=Phase::Hidden;
-    HWND previous=nullptr,chosen=nullptr,selectedSource=nullptr,pressedButtonSource=nullptr,restoreSource=nullptr;
+    HWND previous=nullptr,chosen=nullptr,selectedSource=nullptr,pressedButtonSource=nullptr;
     WindowButton pressedButton=WindowButton::None;
     struct LeftPress {HWND view=nullptr,source=nullptr;DWORD process=0;} leftPress;
     struct MiddlePress {HWND view=nullptr,source=nullptr;DWORD process=0;bool group=false;} middlePress;
@@ -2083,8 +2083,20 @@ public:
         auto&a=*reinterpret_cast<App*>(param);MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfo(monitor,&mi))return TRUE;
         auto v=std::make_unique<View>();v->monitor=monitor;v->bounds=mi.rcMonitor;v->display=mi;a.views.push_back(std::move(v));return TRUE;
     }
+    static bool ValidLiveFrame(const RECT&outer,const RECT&frame){
+        // IsIconic can clear before USER/DWM leave the iconic parking rectangle.
+        // Negative monitor coordinates are valid; reject the parking origin,
+        // then require the visible frame to belong to this outer window.
+        return !(outer.left==-32000&&outer.top==-32000)&&
+            frame.right>frame.left&&frame.bottom>frame.top&&
+            frame.left>=outer.left&&frame.top>=outer.top&&frame.right<=outer.right&&frame.bottom<=outer.bottom;
+    }
     static bool Bounds(HWND hwnd,RECT&r){
-        if(!IsIconic(hwnd))return SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))||GetWindowRect(hwnd,&r);
+        if(!IsIconic(hwnd)){
+            RECT outer{};if(!GetWindowRect(hwnd,&outer))return false;
+            if(FAILED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))r=outer;
+            return !IsIconic(hwnd)&&ValidLiveFrame(outer,r);
+        }
         // Iconic bounds describe the taskbar icon, sometimes at (-32000,-32000).
         // Use the saved restore placement only for layout, without restoring it.
         WINDOWPLACEMENT placement{sizeof(placement)};MONITORINFO monitor{sizeof(monitor)};
@@ -2176,8 +2188,8 @@ public:
             Box actual{double(r.left-v->bounds.left),double(r.top-v->bounds.top),double(r.right-r.left),double(r.bottom-r.top)};
             bool resize=std::abs(actual.w-i.original.w)>.5||std::abs(actual.h-i.original.h)>.5;
             bool moved=std::abs(actual.x-i.original.x)>.5||std::abs(actual.y-i.original.y)>.5;
+            if(resize&&RebindRestoredSample(*v,i,r)==SampleResult::NotReady)return;
             i.original=actual;i.nativeRadius=SystemCornerRadius(source,v->dpi);
-            if(resize)RebindRestoredSample(*v,i,r);
             if(resize||moved){if(deferLayout)sceneNeedsLayout=true;else Relayout();}return;
         }
         if(!IsWindowVisible(source)||GetAncestor(source,GA_ROOT)!=source)return;
@@ -2273,16 +2285,19 @@ public:
         }
         if(GetForegroundWindow()!=target)SetForegroundWindow(target);
     }
-    static RECT SourceRect(const RECT&outer,const RECT&frame,SIZE source){
+    static bool MatchSourceRect(const RECT&outer,const RECT&frame,SIZE source,RECT&sample){
         LONG width=frame.right-frame.left,height=frame.bottom-frame.top;
         auto same=[](LONG a,LONG b){return std::abs(a-b)<=1;};
-        bool valid=width>0&&height>0&&frame.left>=outer.left&&frame.top>=outer.top&&frame.right<=outer.right&&frame.bottom<=outer.bottom;
         bool knownSize=(same(source.cx,width)&&same(source.cy,height))||
                        (same(source.cx,outer.right-outer.left)&&same(source.cy,outer.bottom-outer.top));
         // Private DWM reports visible-frame SIZE, but rcSource still uses the
         // outer-window ORIGIN. Its right edge may therefore exceed source.cx.
         // Cropping by size again would cut away the right/bottom edge a second time.
-        if(valid&&knownSize)return {frame.left-outer.left,frame.top-outer.top,frame.right-outer.left,frame.bottom-outer.top};
+        if(!ValidLiveFrame(outer,frame)||!knownSize)return false;
+        sample={frame.left-outer.left,frame.top-outer.top,frame.right-outer.left,frame.bottom-outer.top};return true;
+    }
+    static RECT SourceRect(const RECT&outer,const RECT&frame,SIZE source){
+        RECT sample{};if(MatchSourceRect(outer,frame,source,sample))return sample;
         return {0,0,source.cx,source.cy};
     }
     bool EnsureExitShadow(View&v,Item&i){
@@ -2299,7 +2314,7 @@ public:
         // synchronous round trip even when the shadow surfaces already exist.
         if(i.restoredSampleValid&&EqualRect(&relative,&i.restoredSample))sample=i.restoredSample;
         else if(i.shadow.root&&EqualRect(&relative,&i.shadow.sample))return AttachShadow(i);
-        else{SIZE size{};if(FAILED(api.querySize(i.source,FALSE,&size)))return false;sample=SourceRect(outer,frame,size);}
+        else{SIZE size{};if(FAILED(api.querySize(i.source,FALSE,&size))||!MatchSourceRect(outer,frame,size,sample))return false;}
         LONG w=sample.right-sample.left,h=sample.bottom-sample.top,pad=LONG(std::ceil(64*v.dpi));
         if(w<=0||h<=0)return false;
         if(i.shadow.root&&EqualRect(&sample,&i.shadow.sample))return AttachShadow(i);
@@ -2725,15 +2740,16 @@ public:
             v->visualOrder=std::move(order);
         }
     }
-    bool RebindRestoredSample(View&v,Item&i,const RECT&r){
+    enum class SampleResult{NotReady,Unchanged,Rebound};
+    SampleResult RebindRestoredSample(View&v,Item&i,const RECT&r){
         // An iconic thumbnail starts with DWM's implicit retained crop.
         // When its source becomes live again, explicitly sample the restored
         // visible frame. Keep the existing destination normalization so the
         // in-flight compositor scale does not jump with the source size.
-        RECT outer{};SIZE size{};
-        bool rebound=false;
-        if(GetWindowRect(i.source,&outer)&&SUCCEEDED(api.querySize(i.source,FALSE,&size))&&size.cx>0&&size.cy>0){
-            RECT sample=SourceRect(outer,r,size);
+        RECT outer{},after{},sample{};SIZE size{};
+        if(!IsIconic(i.source)&&GetWindowRect(i.source,&outer)&&
+           SUCCEEDED(api.querySize(i.source,FALSE,&size))&&size.cx>0&&size.cy>0&&
+           GetWindowRect(i.source,&after)&&EqualRect(&outer,&after)&&!IsIconic(i.source)&&MatchSourceRect(outer,r,size,sample)){
             if(!i.restoredSampleValid||!EqualRect(&sample,&i.restoredSample)){
                 DWM_THUMBNAIL_PROPERTIES properties{};
                 properties.dwFlags=DWM_TNP_RECTSOURCE|DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY|0x04000000;
@@ -2749,12 +2765,20 @@ public:
                 if(SUCCEEDED(hr))hr=surface->SetTransform(i.scale.Get());
                 if(SUCCEEDED(hr))hr=i.content->AddVisual(surface.Get(),FALSE,i.surface.Get());
                 if(SUCCEEDED(hr)){
-                    i.surface->SetTransform(nullptr);i.content->RemoveVisual(i.surface.Get());i.surface=std::move(surface);i.thumbnail=thumbnail;
-                    i.restoredSample=sample;i.restoredSampleValid=true;rebound=true;
-                }else{if(surface)surface->SetTransform(nullptr);Log(L"Rebind restored thumbnail sampling",hr);}
+                    hr=i.content->RemoveVisual(i.surface.Get());
+                    if(FAILED(hr))i.content->RemoveVisual(surface.Get());
+                }
+                if(SUCCEEDED(hr)){
+                    i.surface->SetTransform(nullptr);i.surface=std::move(surface);i.thumbnail=thumbnail;
+                    i.restoredSample=sample;i.restoredSampleValid=true;return SampleResult::Rebound;
+                }
+                if(surface)surface->SetTransform(nullptr);Log(L"Rebind restored thumbnail sampling",hr);return SampleResult::NotReady;
             }
+            return SampleResult::Unchanged;
         }
-        return rebound;
+        // Preserve both the sampled surface and destination until they describe
+        // one live frame. Existing state/location events retry the handoff.
+        return SampleResult::NotReady;
     }
     bool ReconcileWindowStates(bool freshLayout=false){
         bool changed=false;
@@ -2764,24 +2788,22 @@ public:
             if(i.minimized==minimized){
                 if(freshLayout&&!minimized){
                     Box current{double(r.left-v->bounds.left),double(r.top-v->bounds.top),double(r.right-r.left),double(r.bottom-r.top)};
-                    if(std::abs(current.w-i.original.w)>.5||std::abs(current.h-i.original.h)>.5)RebindRestoredSample(*v,i,r);
+                    if((std::abs(current.w-i.original.w)>.5||std::abs(current.h-i.original.h)>.5)&&
+                       RebindRestoredSample(*v,i,r)==SampleResult::NotReady)continue;
                     i.original=current;i.nativeRadius=SystemCornerRadius(i.source,v->dpi);
                 }
                 continue;
             }
-            if(!changed&&!freshLayout)capturedAt=Now();
-            changed=true;
             if(!minimized){
-                RebindRestoredSample(*v,i,r);
+                if(RebindRestoredSample(*v,i,r)==SampleResult::NotReady)continue;
                 i.original={double(r.left-v->bounds.left),double(r.top-v->bounds.top),double(r.right-r.left),double(r.bottom-r.top)};
                 i.nativeRadius=SystemCornerRadius(i.source,v->dpi);
             }else i.restoredSampleValid=false;
+            if(!changed&&!freshLayout)capturedAt=Now();
+            changed=true;
             i.minimized=minimized;
         }
         if(!changed&&!freshLayout)return false;
-        if(restoreSource&&!IsIconic(restoreSource)){
-            if(restoreHook){UnhookWinEvent(restoreHook);restoreHook=nullptr;}restoreSource=nullptr;
-        }
         HWND candidate=keyboardSelection||gestureToken?selectedSource:nullptr;
         ClearSelection();BuildGuard guard(*this);bool targetsChanged=false;
         for(auto&v:views){
@@ -2805,7 +2827,8 @@ public:
             RECT r{};if(!Bounds(i.source,r))return;
             Box restored{double(r.left-v->bounds.left),double(r.top-v->bounds.top),double(r.right-r.left),double(r.bottom-r.top)};
             float radius=SystemCornerRadius(i.source,v->dpi);
-            bool rebound=RebindRestoredSample(*v,i,r);
+            const auto sample=RebindRestoredSample(*v,i,r);if(sample==SampleResult::NotReady)return;
+            bool rebound=sample==SampleResult::Rebound;
             if(EnsureExitShadow(*v,i)){AnimateShadow(i,true);rebound=true;}
             if(std::abs(restored.x-i.original.x)<.1&&std::abs(restored.y-i.original.y)<.1&&std::abs(restored.w-i.original.w)<.1&&std::abs(restored.h-i.original.h)<.1&&radius==i.nativeRadius&&i.radius.to==ExitRadius(*v,i)){if(rebound)device->Commit();return;}
             i.original=restored;i.nativeRadius=radius;
@@ -2817,7 +2840,6 @@ public:
         if(phase==Phase::Hidden||phase==Phase::Closing)return;
         ResetGesture();RemoveProp(controller,kOverviewProperty);
         chosen=selection;
-        if(restoreHook){UnhookWinEvent(restoreHook);restoreHook=nullptr;}restoreSource=nullptr;
         HWND target=chosen?chosen:previous;
         // Match the current native rectangle at handoff, including app-driven
         // size changes that may have happened while the overview was open.
@@ -2828,9 +2850,6 @@ public:
                 // only the other minimized tiles retreat to the taskbar edge.
                 WINDOWPLACEMENT placement{sizeof(placement)};
                 i.nativeRadius=GetWindowPlacement(i.source,&placement)&&(placement.flags&WPF_RESTORETOMAXIMIZED)?0.f:SystemCornerRadius(i.source,v->dpi);
-                DWORD pid=0,tid=GetWindowThreadProcessId(i.source,&pid);
-                restoreSource=i.source;
-                restoreHook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,WindowStateEvent,pid,tid,WINEVENT_OUTOFCONTEXT);
             }
         }
         ClearSelection();
@@ -2858,8 +2877,7 @@ public:
         phase=Phase::Hidden;retainActionFocus=false;
         if(foregroundHook){UnhookWinEvent(foregroundHook);foregroundHook=nullptr;}
         if(destroyHook){UnhookWinEvent(destroyHook);destroyHook=nullptr;}
-        if(restoreHook){UnhookWinEvent(restoreHook);restoreHook=nullptr;}
-        if(windowStateHook){UnhookWinEvent(windowStateHook);windowStateHook=nullptr;}restoreSource=nullptr;
+        if(windowStateHook){UnhookWinEvent(windowStateHook);windowStateHook=nullptr;}
         if(geometryHook){UnhookWinEvent(geometryHook);geometryHook=nullptr;}
         HWND target=chosen?chosen:previous;
         if(restore)ActivateWindow(target,chosen!=nullptr);
@@ -3391,15 +3409,15 @@ static HRESULT WINAPI ToggleHook(void*self,HMONITOR monitor,int flags){
     return originalToggle(self,monitor,flags);
 }
 static HRESULT WINAPI GestureHook(void*self,int action,HWND const*window){
-    // GestureAction 1 requests Task View; 0 performs normal gesture bookkeeping
-    // without scheduling a native view. Preserve that cleanup through the original
-    // method. In particular, never skip TaskViewHost::Show after its view exists.
+    // Upward gestures request Task View (1), or restore the windows hidden by
+    // Show Desktop (4). Both open our overview. Action 0 performs native gesture
+    // cleanup without scheduling either operation.
     if(activeSwipe&&activeSwipe->mode)return originalGesture(self,0,window);
     if(action>=1&&action<=5){
         if(HWND target=RequestTarget()){
             bool visible=reinterpret_cast<ULONG_PTR>(GetProp(target,kOverviewProperty))==kShellAck;
             bool cancel=(action==2||action==3)&&visible;
-            bool select=action==1||((action==4||action==5)&&visible&&activeSwipe);
+            bool select=action==1||action==4||(action==5&&visible&&activeSwipe);
             if(!select&&!cancel)return originalGesture(self,action,window);
             HRESULT cleanup=originalGesture(self,0,window);
             if(FAILED(cleanup))return cleanup;
